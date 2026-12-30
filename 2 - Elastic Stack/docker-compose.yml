@@ -1,0 +1,112 @@
+# Celé řešení 2. části se spouští příkazem: docker compose up -d
+# Elastic Stack: Elasticsearch (1 uzel) + Kibana + Logstash (import 6 CSV souborů) + jednorázová služba setup
+# (hesla, role a uživatel pro Logstash) + jednorázová služba dashboard-import (dashboard v Kibaně).
+# Verze obrazů, hesla a porty se načítají ze souboru .env (tag latest se nepoužívá).
+# Bez atributu version (Compose Specification).
+
+services:
+  # ---------- Elasticsearch (1 uzel, zabezpečení zapnuté) ----------
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELK_VERSION}
+    container_name: elasticsearch
+    environment:
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD}
+      ES_JAVA_OPTS: -Xms${ES_HEAP} -Xmx${ES_HEAP}
+    mem_limit: 1536m
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+    ports:
+      - "${ES_PORT}:9200"
+    volumes:
+      - ./elk/elasticsearch/config/elasticsearch.yml:/usr/share/elasticsearch/config/elasticsearch.yml:ro
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      # cluster odpovídá a je green nebo yellow (yellow = repliky bez druhého uzlu, na 1 uzlu je to očekávané)
+      test: ["CMD-SHELL", "curl -s -u elastic:$$ELASTIC_PASSWORD http://localhost:9200/_cluster/health | grep -Eq '\"status\":\"(green|yellow)\"'"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 20s
+
+  # ---------- setup: hesla, role a uživatel pro Logstash (jednorázově, idempotentně) ----------
+  setup:
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELK_VERSION}
+    container_name: setup
+    restart: "no"
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+    environment:
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD}
+      KIBANA_PASSWORD: ${KIBANA_PASSWORD}
+      LOGSTASH_USER: ${LOGSTASH_USER}
+      LOGSTASH_PASSWORD: ${LOGSTASH_PASSWORD}
+    volumes:
+      - ./elk/setup:/setup:ro
+    entrypoint: ["bash", "/setup/setup.sh"]
+
+  # ---------- Kibana ----------
+  kibana:
+    image: docker.elastic.co/kibana/kibana:${ELK_VERSION}
+    container_name: kibana
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+      setup: { condition: service_completed_successfully }
+    environment:
+      KIBANA_PASSWORD: ${KIBANA_PASSWORD}
+      KIBANA_ENCRYPTION_KEY: ${KIBANA_ENCRYPTION_KEY}
+    mem_limit: 1536m
+    ports:
+      - "${KIBANA_PORT}:5601"
+    volumes:
+      - ./elk/kibana/config/kibana.yml:/usr/share/kibana/config/kibana.yml:ro
+    healthcheck:
+      # Kibana je plně připravená, až když celkový stav hlásí "available"
+      test: ["CMD-SHELL", "curl -s http://localhost:5601/api/status | grep -q '\"level\":\"available\"'"]
+      interval: 10s
+      timeout: 10s
+      retries: 40
+      start_period: 40s
+
+  # ---------- Logstash: import 6 CSV souborů do 3 indexů (jedna pipeline na soubor) ----------
+  logstash:
+    image: docker.elastic.co/logstash/logstash:${ELK_VERSION}
+    container_name: logstash
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+      setup: { condition: service_completed_successfully }
+    environment:
+      LS_JAVA_OPTS: -Xms${LS_HEAP} -Xmx${LS_HEAP}
+      LOGSTASH_USER: ${LOGSTASH_USER}
+      LOGSTASH_PASSWORD: ${LOGSTASH_PASSWORD}
+    mem_limit: 1536m
+    volumes:
+      - ./elk/logstash/config/logstash.yml:/usr/share/logstash/config/logstash.yml:ro
+      - ./elk/logstash/config/pipelines.yml:/usr/share/logstash/config/pipelines.yml:ro
+      - ./elk/logstash/pipeline:/usr/share/logstash/pipeline:ro
+      - ./elk/logstash/template:/usr/share/logstash/templates:ro
+      - ./elk/logstash/data:/lookup:ro
+      - ./data:/import:ro
+    healthcheck:
+      # API Logstash odpovídá a všech 6 pipelines je načteno
+      test: ["CMD-SHELL", "curl -s http://localhost:9600/_node/pipelines | grep -q casopisy_1 && curl -s http://localhost:9600/_node/pipelines | grep -q obsah_2"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+
+  # ---------- dashboard-import: data views, vizualizace a dashboard do Kibany (jednorázově, idempotentně) ----------
+  dashboard-import:
+    image: docker.elastic.co/kibana/kibana:${ELK_VERSION}
+    container_name: dashboard-import
+    restart: "no"
+    depends_on:
+      kibana: { condition: service_healthy }
+    environment:
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD}
+    volumes:
+      - ./elk/setup/import_dashboard.sh:/import_dashboard.sh:ro
+      - ./results/dashboard.ndjson:/results/dashboard.ndjson:ro
+    entrypoint: ["bash", "/import_dashboard.sh"]
+
+volumes:
+  esdata:

@@ -1,0 +1,90 @@
+{
+  "index_patterns": [
+    "manga-obsah"
+  ],
+  "priority": 500,
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 1,
+      "refresh_interval": "1s"
+    },
+    "mappings": {
+      "dynamic": "strict",
+      "properties": {
+        "content_id": {
+          "type": "keyword"
+        },
+        "issue_id": {
+          "type": "keyword"
+        },
+        "work_id": {
+          "type": "keyword"
+        },
+        "content_type": {
+          "type": "keyword"
+        },
+        "title": {
+          "type": "text",
+          "fields": {
+            "keyword": {
+              "type": "keyword",
+              "ignore_above": 256
+            }
+          }
+        },
+        "subtitle": {
+          "type": "text",
+          "fields": {
+            "keyword": {
+              "type": "keyword",
+              "ignore_above": 256
+            }
+          }
+        },
+        "creator_credit": {
+          "type": "text",
+          "fields": {
+            "keyword": {
+              "type": "keyword",
+              "ignore_above": 256
+            }
+          }
+        },
+        "original_work_credit": {
+          "type": "text",
+          "fields": {
+            "keyword": {
+              "type": "keyword",
+              "ignore_above": 256
+            }
+          }
+        },
+        "page_start": {
+          "type": "integer"
+        },
+        "page_end": {
+          "type": "integer"
+        },
+        "page_count": {
+          "type": "integer"
+        },
+        "item_condition": {
+          "type": "keyword"
+        },
+        "issue_year": {
+          "type": "integer"
+        },
+        "magazine_title": {
+          "type": "keyword"
+        },
+        "magazine_publisher": {
+          "type": "keyword"
+        }
+      }
+    }
+  },
+  "_meta": {
+    "popis": "Composable Index Template pro kolekci obsah (semestrální práce, katalog manga časopisů)"
+  }
+}

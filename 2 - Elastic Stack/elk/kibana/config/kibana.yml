@@ -1,0 +1,17 @@
+# Konfigurace Kibany. Hodnoty ${...} se doplňují z proměnných prostředí kontejneru (z .env).
+server.name: kibana
+server.host: 0.0.0.0
+server.publicBaseUrl: http://localhost:5601
+
+elasticsearch.hosts: ["http://elasticsearch:9200"]
+# Kibana se k Elasticsearch připojuje systémovým uživatelem kibana_system (jeho heslo nastavuje služba setup)
+elasticsearch.username: kibana_system
+elasticsearch.password: ${KIBANA_PASSWORD}
+
+# šifrovací klíče (min. 32 znaků) pro relace, uložené objekty a reporty
+xpack.security.encryptionKey: ${KIBANA_ENCRYPTION_KEY}
+xpack.encryptedSavedObjects.encryptionKey: ${KIBANA_ENCRYPTION_KEY}
+xpack.reporting.encryptionKey: ${KIBANA_ENCRYPTION_KEY}
+
+telemetry.optIn: false
+telemetry.allowChangingOptInStatus: false

@@ -1,0 +1,249 @@
+# Celé řešení 1. části se spouští příkazem: docker compose up -d
+# Sharded cluster MongoDB: 3 config servery (rs "cfg"), 3 shardy po 3 uzlech (rs "shard1..3"), router mongos.
+# Konfigurovatelné hodnoty (verze obrazů, hesla, porty) se načítají ze souboru .env.
+
+# Pozor: config servery (--configsvr) ukládají data do /data/configdb (ne /data/db), proto je na něj připojen volume;
+# jinak by metadata clusteru zanikla s kontejnerem a po `docker compose down` by se cluster rozešel.
+# Společná část všech mongod uzlů (YAML kotva, aby se neopakovala 12×).
+# Bez MONGO_INITDB_ROOT_*: image by pro dočasný start odmítl --configsvr/--shardsvr bez --replSet.
+# Shardy mají orphanCleanupDelaySecs=5 (výchozí 900 s), aby šel v ukázkových dotazech chunk přesunout tam a zpět.
+# Root uživatele vytvářejí init-* služby přes localhost exception (viz scripts/replica.sh).
+x-mongod: &mongod
+  image: mongo:${MONGO_VERSION}
+  depends_on:
+    keygen:
+      condition: service_completed_successfully
+  mem_limit: 400m
+  healthcheck:
+    test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+    interval: 5s
+    timeout: 5s
+    retries: 10
+    start_period: 10s
+
+# Společná část jednorázových inicializačních služeb
+x-init: &init
+  image: mongo:${MONGO_VERSION}
+  environment:
+    MONGO_ROOT_USER: ${MONGO_ROOT_USER}
+    MONGO_ROOT_PASS: ${MONGO_ROOT_PASS}
+    MONGO_READER_USER: ${MONGO_READER_USER}
+    MONGO_READER_PASS: ${MONGO_READER_PASS}
+    MONGO_WRITER_USER: ${MONGO_WRITER_USER}
+    MONGO_WRITER_PASS: ${MONGO_WRITER_PASS}
+  volumes:
+    - ./scripts:/scripts-in:ro
+    - ./data:/data-in:ro
+
+services:
+  # ---------- sdílený klíč pro interní autentizaci uzlů ----------
+  keygen:
+    image: mongo:${MONGO_VERSION}
+    user: root
+    entrypoint:
+      - bash
+      - -c
+      - |
+        if [ ! -f /keys/keyfile ]; then openssl rand -base64 756 > /keys/keyfile; fi
+        chmod 400 /keys/keyfile
+        chown 999:999 /keys/keyfile
+    volumes:
+      - keys:/keys
+
+  # ---------- config servery (replikační sada "cfg") ----------
+  cfg1:
+    <<: *mongod
+    container_name: cfg1
+    command: ["mongod", "--configsvr", "--replSet", "cfg", "--port", "27017", "--keyFile", "/keys/keyfile", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+    volumes: [ "keys:/keys:ro", "cfg1_data:/data/configdb" ]
+  cfg2:
+    <<: *mongod
+    container_name: cfg2
+    command: ["mongod", "--configsvr", "--replSet", "cfg", "--port", "27017", "--keyFile", "/keys/keyfile", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+    volumes: [ "keys:/keys:ro", "cfg2_data:/data/configdb" ]
+  cfg3:
+    <<: *mongod
+    container_name: cfg3
+    command: ["mongod", "--configsvr", "--replSet", "cfg", "--port", "27017", "--keyFile", "/keys/keyfile", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"]
+    volumes: [ "keys:/keys:ro", "cfg3_data:/data/configdb" ]
+
+  # ---------- shard 1 (replikační sada "shard1") ----------
+  s1n1:
+    <<: *mongod
+    container_name: s1n1
+    command: ["mongod", "--shardsvr", "--replSet", "shard1", "--port", "27017", "--keyFile", "/keys/keyfile", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "orphanCleanupDelaySecs=5"]
+    volumes: [ "keys:/keys:ro", "s1n1_data:/data/db" ]
+  s1n2:
+    <<: *mongod
+    container_name: s1n2
+    command: ["mongod", "--shardsvr", "--replSet", "shard1", "--port", "27017", "--keyFile", "/keys/keyfile", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "orphanCleanupDelaySecs=5"]
+    volumes: [ "keys:/keys:ro", "s1n2_data:/data/db" ]
+  s1n3:
+    <<: *mongod
+    container_name: s1n3
+    command: ["mongod", "--shardsvr", "--replSet", "shard1", "--port", "27017", "--keyFile", "/keys/keyfile", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "orphanCleanupDelaySecs=5"]
+    volumes: [ "keys:/keys:ro", "s1n3_data:/data/db" ]
+
+  # ---------- shard 2 ----------
+  s2n1:
+    <<: *mongod
+    container_name: s2n1
+    command: ["mongod", "--shardsvr", "--replSet", "shard2", "--port", "27017", "--keyFile", "/keys/keyfile", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "orphanCleanupDelaySecs=5"]
+    volumes: [ "keys:/keys:ro", "s2n1_data:/data/db" ]
+  s2n2:
+    <<: *mongod
+    container_name: s2n2
+    command: ["mongod", "--shardsvr", "--replSet", "shard2", "--port", "27017", "--keyFile", "/keys/keyfile", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "orphanCleanupDelaySecs=5"]
+    volumes: [ "keys:/keys:ro", "s2n2_data:/data/db" ]
+  s2n3:
+    <<: *mongod
+    container_name: s2n3
+    command: ["mongod", "--shardsvr", "--replSet", "shard2", "--port", "27017", "--keyFile", "/keys/keyfile", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "orphanCleanupDelaySecs=5"]
+    volumes: [ "keys:/keys:ro", "s2n3_data:/data/db" ]
+
+  # ---------- shard 3 ----------
+  s3n1:
+    <<: *mongod
+    container_name: s3n1
+    command: ["mongod", "--shardsvr", "--replSet", "shard3", "--port", "27017", "--keyFile", "/keys/keyfile", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "orphanCleanupDelaySecs=5"]
+    volumes: [ "keys:/keys:ro", "s3n1_data:/data/db" ]
+  s3n2:
+    <<: *mongod
+    container_name: s3n2
+    command: ["mongod", "--shardsvr", "--replSet", "shard3", "--port", "27017", "--keyFile", "/keys/keyfile", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "orphanCleanupDelaySecs=5"]
+    volumes: [ "keys:/keys:ro", "s3n2_data:/data/db" ]
+  s3n3:
+    <<: *mongod
+    container_name: s3n3
+    command: ["mongod", "--shardsvr", "--replSet", "shard3", "--port", "27017", "--keyFile", "/keys/keyfile", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25", "--setParameter", "orphanCleanupDelaySecs=5"]
+    volumes: [ "keys:/keys:ro", "s3n3_data:/data/db" ]
+
+  # ---------- inicializace replikačních sad ----------
+  init-cfg:
+    <<: *init
+    network_mode: "service:cfg1"
+    depends_on:
+      cfg1: { condition: service_healthy }
+      cfg2: { condition: service_healthy }
+      cfg3: { condition: service_healthy }
+    entrypoint: ["bash", "/scripts-in/replica.sh", "cfg", "configsvr", "cfg1", "cfg2", "cfg3"]
+
+  init-shard1:
+    <<: *init
+    network_mode: "service:s1n1"
+    depends_on:
+      s1n1: { condition: service_healthy }
+      s1n2: { condition: service_healthy }
+      s1n3: { condition: service_healthy }
+    entrypoint: ["bash", "/scripts-in/replica.sh", "shard1", "shardsvr", "s1n1", "s1n2", "s1n3"]
+
+  init-shard2:
+    <<: *init
+    network_mode: "service:s2n1"
+    depends_on:
+      s2n1: { condition: service_healthy }
+      s2n2: { condition: service_healthy }
+      s2n3: { condition: service_healthy }
+    entrypoint: ["bash", "/scripts-in/replica.sh", "shard2", "shardsvr", "s2n1", "s2n2", "s2n3"]
+
+  init-shard3:
+    <<: *init
+    network_mode: "service:s3n1"
+    depends_on:
+      s3n1: { condition: service_healthy }
+      s3n2: { condition: service_healthy }
+      s3n3: { condition: service_healthy }
+    entrypoint: ["bash", "/scripts-in/replica.sh", "shard3", "shardsvr", "s3n1", "s3n2", "s3n3"]
+
+  # ---------- router (jediný vstupní bod pro klienty) ----------
+  mongos:
+    image: mongo:${MONGO_VERSION}
+    container_name: mongos
+    command: ["mongos", "--configdb", "cfg/cfg1:27017,cfg2:27017,cfg3:27017", "--keyFile", "/keys/keyfile", "--bind_ip_all"]
+    ports:
+      - "${MONGOS_PORT}:27017"
+    environment:
+      # jen pro pohodlné připojení v dotazech a ověření rolí: docker compose exec mongos bash -c 'mongosh ...'
+      MONGO_ROOT_USER: ${MONGO_ROOT_USER}
+      MONGO_ROOT_PASS: ${MONGO_ROOT_PASS}
+      MONGO_READER_USER: ${MONGO_READER_USER}
+      MONGO_READER_PASS: ${MONGO_READER_PASS}
+      MONGO_WRITER_USER: ${MONGO_WRITER_USER}
+      MONGO_WRITER_PASS: ${MONGO_WRITER_PASS}
+    depends_on:
+      keygen: { condition: service_completed_successfully }
+      init-cfg: { condition: service_completed_successfully }
+    volumes:
+      - keys:/keys:ro
+    mem_limit: 400m
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ---------- inicializace clusteru: shardy → schéma → sharding kolekce → import ----------
+  init-cluster:
+    <<: *init
+    depends_on:
+      mongos: { condition: service_healthy }
+      init-shard1: { condition: service_completed_successfully }
+      init-shard2: { condition: service_completed_successfully }
+      init-shard3: { condition: service_completed_successfully }
+    entrypoint: ["bash", "/scripts-in/run_js.sh", "/scripts-in/cluster.js"]
+
+  init-schema:
+    <<: *init
+    depends_on:
+      init-cluster: { condition: service_completed_successfully }
+    entrypoint: ["bash", "/scripts-in/run_js.sh", "/scripts-in/schema.js"]
+
+  init-sharding:
+    <<: *init
+    depends_on:
+      init-schema: { condition: service_completed_successfully }
+    entrypoint: ["bash", "/scripts-in/run_js.sh", "/scripts-in/sharding.js"]
+
+  init-import:
+    <<: *init
+    depends_on:
+      init-sharding: { condition: service_completed_successfully }
+    entrypoint: ["bash", "/scripts-in/import.sh"]
+
+  # ---------- webové rozhraní MongoDB Compass (komunitní obraz, jen pro čtení: uživatel pivo_reader) ----------
+  compass:
+    image: haohanyang/compass-web:${COMPASS_VERSION}
+    container_name: compass
+    environment:
+      CW_HOST: 0.0.0.0
+      CW_MONGO_URI: mongodb://${MONGO_READER_USER}:${MONGO_READER_PASS}@mongos:27017/pivo?authSource=pivo
+    ports:
+      - "${COMPASS_PORT}:8080"
+    depends_on:
+      mongos: { condition: service_healthy }
+      init-import: { condition: service_completed_successfully }
+    mem_limit: 512m
+
+  # ---------- kontrolní skript (spouští se ručně): docker compose run --rm check ----------
+  check:
+    <<: *init
+    profiles: ["tools"]
+    depends_on:
+      init-import: { condition: service_completed_successfully }
+    entrypoint: ["bash", "/scripts-in/check.sh"]
+
+volumes:
+  keys:
+  cfg1_data:
+  cfg2_data:
+  cfg3_data:
+  s1n1_data:
+  s1n2_data:
+  s1n3_data:
+  s2n1_data:
+  s2n2_data:
+  s2n3_data:
+  s3n1_data:
+  s3n2_data:
+  s3n3_data:

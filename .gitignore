@@ -1,0 +1,23 @@
+# přihlašovací údaje a lokální konfigurace
+.env
+*.env
+!.env.example
+
+# Python a Jupyter
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# systémové a dočasné soubory
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*~
+.idea/
+.vscode/
+
+# původní data MADB (≈ 240 MB, nesmí do odevzdání; výřez je v 2 - Elastic Stack/data/*.csv)
+2 - Elastic Stack/data/archive/

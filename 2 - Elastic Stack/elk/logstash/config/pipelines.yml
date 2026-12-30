@@ -1,0 +1,26 @@
+# Registrace pipelines: jeden datový soubor = jedna pipeline = jeden .conf
+# (soubory casopisy_*, cisla_*, obsah_* do indexů manga-casopisy, manga-cisla, manga-obsah)
+- pipeline.id: casopisy_1
+  path.config: "/usr/share/logstash/pipeline/casopisy_1.conf"
+  pipeline.workers: 1
+  pipeline.ecs_compatibility: disabled
+- pipeline.id: casopisy_2
+  path.config: "/usr/share/logstash/pipeline/casopisy_2.conf"
+  pipeline.workers: 1
+  pipeline.ecs_compatibility: disabled
+- pipeline.id: cisla_1
+  path.config: "/usr/share/logstash/pipeline/cisla_1.conf"
+  pipeline.workers: 1
+  pipeline.ecs_compatibility: disabled
+- pipeline.id: cisla_2
+  path.config: "/usr/share/logstash/pipeline/cisla_2.conf"
+  pipeline.workers: 1
+  pipeline.ecs_compatibility: disabled
+- pipeline.id: obsah_1
+  path.config: "/usr/share/logstash/pipeline/obsah_1.conf"
+  pipeline.workers: 1
+  pipeline.ecs_compatibility: disabled
+- pipeline.id: obsah_2
+  path.config: "/usr/share/logstash/pipeline/obsah_2.conf"
+  pipeline.workers: 1
+  pipeline.ecs_compatibility: disabled

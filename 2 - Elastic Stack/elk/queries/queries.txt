@@ -1,0 +1,1330 @@
+Dotazy do Elasticsearch (index manga-casopisy, manga-cisla, manga-obsah)  –  formát konzole Kibana Dev Tools
+==================================================================================================================
+Spuštění: Kibana (http://localhost:5601, uživatel elastic, heslo z .env) -> Dev Tools (Management -> Dev Tools) -> vložit dotaz -> ▶.
+Dotazy 1–5 jsou v jazyce Query DSL (JSON), dotaz 6 je v ES|QL a jeho srovnání s Query DSL tvoří kroky 6a a 6b.
+Každý dotaz obsahuje: zadání v přirozeném jazyce, přesný dotaz, výstup (z běžícího stacku, ES 9.2.3), vysvětlení a interpretaci.
+Z odpovědí jsou kvůli délce vynechány pole took / timed_out / _shards, u dlouhých výstupů je ponechán reprezentativní začátek.
+
+Pokrytí požadavků:
+  - bool + filter: dotazy 1, 2, 3, 4          - sort: dotazy 1, 3
+  - wildcard: dotaz 3                         - range: dotazy 1, 3, 4
+  - bucket/metric/pipeline agregace: dotazy 1, 2, 3, 5 (derivative, bucket_script, bucket_selector, max_bucket)
+  - fulltext s fuzziness + highlight: dotaz 4 - ES|QL s LOOKUP JOIN a srovnáním s Query DSL: dotaz 6, 6a, 6b
+
+Data: manga-casopisy 5 771, manga-cisla 16 000, manga-obsah 16 000 dokumentů (japonský katalog manga časopisů).
+Pozn.: položky obsahu (manga-obsah) mají pole issue_year, magazine_title a magazine_publisher doplněná při importu z čísel a časopisů (viz Logstash pipelines).
+
+==================================================================
+Dotaz 1  (Query DSL) – Nejdražší čísla 80. a 90. let a vydavatelé s nejvyšší průměrnou cenou
+==================================================================
+Zadání:
+Která nejdražší čísla časopisů vyšla v letech 1980–1999 (bez tenkých sešitů pod 100 stran a bez čísel bez ceny) a kteří vydavatelé měli v tomto období nejvyšší průměrnou cenu čísla (spolu s průměrným rozsahem)?
+
+Příkaz:
+GET /manga-cisla/_search
+{
+  "size": 5,
+  "_source": [
+    "title",
+    "issue_date",
+    "publisher",
+    "price_yen",
+    "pages"
+  ],
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "issue_year": {
+              "gte": 1980,
+              "lte": 1999
+            }
+          }
+        },
+        {
+          "exists": {
+            "field": "price_yen"
+          }
+        }
+      ],
+      "must_not": [
+        {
+          "range": {
+            "pages": {
+              "lt": 100
+            }
+          }
+        }
+      ]
+    }
+  },
+  "sort": [
+    {
+      "price_yen": "desc"
+    },
+    {
+      "pages": "desc"
+    },
+    {
+      "issue_date": "asc"
+    }
+  ],
+  "aggs": {
+    "podle_vydavatele": {
+      "terms": {
+        "field": "publisher",
+        "size": 5,
+        "order": {
+          "prum_cena": "desc"
+        }
+      },
+      "aggs": {
+        "prum_cena": {
+          "avg": {
+            "field": "price_yen"
+          }
+        },
+        "prum_stran": {
+          "avg": {
+            "field": "pages"
+          }
+        }
+      }
+    }
+  }
+}
+
+Výstup:
+// (z odpovědi vynecháno: took, timed_out, _shards)
+{
+  "hits": {
+    "total": {
+      "value": 5458,
+      "relation": "eq"
+    },
+    "max_score": null,
+    "hits": [
+      {
+        "_index": "manga-cisla",
+        "_id": "M550043",
+        "_score": null,
+        "_source": {
+          "price_yen": 690,
+          "pages": 268,
+          "title": "月刊漫画ガロ",
+          "publisher": "青林堂",
+          "issue_date": "1997-05-01"
+        },
+        "sort": [
+          690,
+          268,
+          862444800000
+        ]
+      },
+      {
+        "_index": "manga-cisla",
+        "_id": "M550041",
+        "_score": null,
+        "_source": {
+          "price_yen": 690,
+          "pages": 268,
+          "title": "月刊漫画ガロ",
+          "publisher": "青林堂",
+          "issue_date": "1997-07-01"
+        },
+        "sort": [
+          690,
+          268,
+          867715200000
+        ]
+      },
+      {
+        "_index": "manga-cisla",
+        "_id": "M550040",
+        "_score": null,
+        "_source": {
+          "price_yen": 690,
+          "pages": 268,
+          "title": "月刊漫画ガロ",
+          "publisher": "青林堂",
+          "issue_date": "1997-08-01"
+        },
+        "sort": [
+          690,
+          268,
+          870393600000
+        ]
+      },
+      {
+        "_index": "manga-cisla",
+        "_id": "M550042",
+        "_score": null,
+        "_source": {
+          "price_yen": 690,
+          "pages": 264,
+          "title": "月刊漫画ガロ",
+          "publisher": "青林堂",
+          "issue_date": "1997-06-01"
+        },
+        "sort": [
+          690,
+          264,
+          865123200000
+        ]
+      },
+      {
+        "_index": "manga-cisla",
+        "_id": "M550064",
+        "_score": null,
+        "_source": {
+          "price_yen": 680,
+          "pages": 394,
+          "title": "月刊漫画ガロ",
+          "publisher": "青林堂",
+          "issue_date": "1995-09-01"
+        },
+        "sort": [
+          680,
+          394,
+          809913600000
+        ]
+      }
+    ]
+  },
+  "aggregations": {
+    "podle_vydavatele": {
+      "doc_count_error_upper_bound": 0,
+      "sum_other_doc_count": 2211,
+      "buckets": [
+        {
+          "key": "青林堂",
+          "doc_count": 207,
+          "prum_cena": {
+            "value": 476.9951690821256
+          },
+          "prum_stran": {
+            "value": 242.06763285024155
+          }
+        },
+        {
+          "key": "朝日ソノラマ",
+          "doc_count": 18,
+          "prum_cena": {
+            "value": 347.22222222222223
+          },
+          "prum_stran": {
+            "value": 359.1111111111111
+          }
+        },
+        {
+          "key": "白泉社",
+          "doc_count": 103,
+          "prum_cena": {
+            "value": 254.48543689320388
+          },
+          "prum_stran": {
+            "value": 425.86407766990294
+          }
+        },
+        {
+          "key": "講談社",
+          "doc_count": 1220,
+          "prum_cena": {
+            "value": 232.68032786885246
+          },
+          "prum_stran": {
+            "value": 409.1049180327869
+          }
+        },
+        {
+          "key": "小学館",
+          "doc_count": 1699,
+          "prum_cena": {
+            "value": 225.59152442613302
+          },
+          "prum_stran": {
+            "value": 372.87220259128384
+          }
+        }
+      ]
+    }
+  }
+}
+
+Vysvětlení:
+Dotaz kombinuje tři věci. (1) `bool` s `filter` (rozsah `issue_year` a `exists` na `price_yen`) omezuje množinu dokumentů bez počítání skóre a kontext `filter` se navíc cachuje; `must_not` vyřadí čísla pod 100 stran. (2) `sort` řadí výsledky podle ceny sestupně a při shodě podle počtu stran a data vydání, takže pořadí je deterministické (bez `sort` by se řadilo podle skóre, které je u samých filtrů pro všechny stejné). `size: 5` vrátí jen 5 nejlepších dokumentů. (3) Agregace `terms` nad `publisher` (keyword) vytvoří bucket pro každého vydavatele, `order` podle podagregace `prum_cena` je seřadí podle průměrné ceny a vnořené agregace `avg` počítají průměrnou cenu a stránkování. Agregace se počítají nad stejnou množinou dokumentů, kterou vybral `query`, nikoli jen nad 5 vrácenými hity.
+
+Interpretace:
+Nejdražší čísla 80. a 90. let (po vyřazení tenkých sešitů) jsou čtyři čísla měsíčníku 月刊漫画ガロ (Garo) vydavatele 青林堂 z roku 1997 za 690 jenů; pátý hit je číslo téhož časopisu z roku 1995 za 680 jenů (394 stran). Cena je zhruba třikrát vyšší než běžná cena čísla (průměr za celou množinu je okolo 230 jenů). Množinu dotazu splňuje 5 458 čísel. Agregace ukazuje, že průměrně nejdražší byl právě vydavatel 青林堂 (477 jenů, 207 čísel), s odstupem následuje 朝日ソノラマ (347 jenů, ale jen 18 čísel). Vydavatelé s největším počtem čísel, 講談社 (1 220 čísel) a 小学館 (1 699 čísel), mají průměr jen 233 a 226 jenů. Cena tedy souvisí spíš s typem časopisu než s velikostí vydavatele (dotaz 6 ukazuje, že týdeníky jsou levnější než měsíčníky).
+
+==================================================================
+Dotaz 2  (Query DSL) – Vývoj ceny a rozsahu čísel po pětiletích (pipeline agregace)
+==================================================================
+Zadání:
+Jak se po pětiletích vyvíjí průměrná cena a průměrný počet stran čísla, o kolik jenů cena mezi obdobími vzrostla a kolik jenů stála průměrně jedna strana? Ve kterém pětiletí byl nárůst ceny největší?
+
+Příkaz:
+GET /manga-cisla/_search?filter_path=hits.total,aggregations
+{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "exists": {
+            "field": "price_yen"
+          }
+        },
+        {
+          "exists": {
+            "field": "pages"
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "po_petiletich": {
+      "histogram": {
+        "field": "issue_year",
+        "interval": 5,
+        "min_doc_count": 0
+      },
+      "aggs": {
+        "prum_cena": {
+          "avg": {
+            "field": "price_yen"
+          }
+        },
+        "prum_stran": {
+          "avg": {
+            "field": "pages"
+          }
+        },
+        "narust_ceny": {
+          "derivative": {
+            "buckets_path": "prum_cena"
+          }
+        },
+        "jen_za_stranu": {
+          "bucket_script": {
+            "buckets_path": {
+              "c": "prum_cena",
+              "s": "prum_stran"
+            },
+            "script": "params.c / params.s"
+          }
+        }
+      }
+    },
+    "nejvetsi_narust": {
+      "max_bucket": {
+        "buckets_path": "po_petiletich>narust_ceny"
+      }
+    }
+  }
+}
+
+Výstup:
+{
+  "hits": {
+    "total": {
+      "value": 10000,
+      "relation": "gte"
+    }
+  },
+  "aggregations": {
+    "po_petiletich": {
+      "buckets": [
+        {
+          "key": 1960.0,
+          "doc_count": 491,
+          "prum_stran": {
+            "value": 182.59674134419552
+          },
+          "prum_cena": {
+            "value": 58.289205702647656
+          },
+          "jen_za_stranu": {
+            "value": 0.31922369081479
+          }
+        },
+        {
+          "key": 1965.0,
+          "doc_count": 959,
+          "prum_stran": {
+            "value": 243.50260688216892
+          },
+          "prum_cena": {
+            "value": 93.58706986444213
+          },
+          "narust_ceny": {
+            "value": 35.29786416179447
+          },
+          "jen_za_stranu": {
+            "value": 0.3843370346738381
+          }
+        },
+        {
+          "key": 1970.0,
+          "doc_count": 1627,
+          "prum_stran": {
+            "value": 279.09588199139523
+          },
+          "prum_cena": {
+            "value": 122.70436385986478
+          },
+          "narust_ceny": {
+            "value": 29.117293995422656
+          },
+          "jen_za_stranu": {
+            "value": 0.4396494960239072
+          }
+        },
+        {
+          "key": 1975.0,
+          "doc_count": 1694,
+          "prum_stran": {
+            "value": 299.702479338843
+          },
+          "prum_cena": {
+            "value": 181.20543093270365
+          },
+          "narust_ceny": {
+            "value": 58.501067072838865
+          },
+          "jen_za_stranu": {
+            "value": 0.6046177239923103
+          }
+        },
+        {
+          "key": 1980.0,
+          "doc_count": 1392,
+          "prum_stran": {
+            "value": 341.60201149425285
+          },
+          "prum_cena": {
+            "value": 212.57183908045977
+          },
+          "narust_ceny": {
+            "value": 31.36640814775612
+          },
+          "jen_za_stranu": {
+            "value": 0.6222792370297155
+          }
+        },
+        {
+          "key": 1985.0,
+          "doc_count": 1357,
+          "prum_stran": {
+            "value": 370.30729550479
+          },
+          "prum_cena": {
+            "value": 217.52394988946205
+          },
+          "narust_ceny": {
+            "value": 4.952110809002278
+          },
+          "jen_za_stranu": {
+            "value": 0.5874147026807587
+          }
+        },
+        {
+          "key": 1990.0,
+          "doc_count": 1381,
+          "prum_stran": {
+            "value": 408.902244750181
+          },
+          "prum_cena": {
+            "value": 239.62490948587978
+          },
+          "narust_ceny": {
+            "value": 22.100959596417738
+          },
+          "jen_za_stranu": {
+            "value": 0.5860200391716576
+          }
+        },
+        {
+          "key": 1995.0,
+          "doc_count": 1331,
+          "prum_stran": {
+            "value": 436.61307287753567
+          },
+          "prum_cena": {
+            "value": 257.55672426746804
+          },
+          "narust_ceny": {
+            "value": 17.93181478158826
+          },
+          "jen_za_stranu": {
+            "value": 0.5898969597268778
+          }
+        },
+        {
+          "key": 2000.0,
+          "doc_count": 1573,
+          "prum_stran": {
+            "value": 430.52701843610936
+          },
+          "prum_cena": {
+            "value": 259.30260648442464
+          },
+          "narust_ceny": {
+            "value": 1.745882216956602
+          },
+          "jen_za_stranu": {
+            "value": 0.6022911347732417
+          }
+        },
+        {
+          "key": 2005.0,
+          "doc_count": 1570,
+          "prum_stran": {
+            "value": 448.90254777070066
+          },
+          "prum_cena": {
+            "value": 270.0917197452229
+          },
+          "narust_ceny": {
+            "value": 10.789113260798274
+          },
+          "jen_za_stranu": {
+            "value": 0.6016711669081142
+          }
+        },
+        {
+          "key": 2010.0,
+          "doc_count": 1172,
+          "prum_stran": {
+            "value": 494.3976109215017
+          },
+          "prum_cena": {
+            "value": 290.42747440273035
+          },
+          "narust_ceny": {
+            "value": 20.335754657507437
+          },
+          "jen_za_stranu": {
+            "value": 0.5874370506390718
+          }
+        },
+        {
+          "key": 2015.0,
+          "doc_count": 653,
+          "prum_stran": {
+            "value": 487.83614088820826
+          },
+          "prum_cena": {
+            "value": 306.4977029096478
+          },
+          "narust_ceny": {
+            "value": 16.07022850691743
+          },
+          "jen_za_stranu": {
+            "value": 0.6282800252388113
+          }
+        }
+      ]
+    },
+    "nejvetsi_narust": {
+      "value": 58.501067072838865,
+      "keys": [
+        "1975.0"
+      ]
+    }
+  }
+}
+
+Vysvětlení:
+Číselná agregace `histogram` nad `issue_year` s `interval: 5` rozdělí čísla do pětiletých košů (1960, 1965, …). `min_doc_count: 0` je u histogramu s pipeline agregací `derivative` povinné, aby v řadě nevznikaly mezery (prázdné koše by se vrátily s nulovým počtem; v našich datech žádné nejsou). V každém koši počítají metrické agregace `avg` průměrnou cenu a stránkování. Pak následují dvě **pipeline agregace**, které nepracují s dokumenty, ale s výsledky jiných agregací přes `buckets_path`: `derivative` spočítá rozdíl průměrné ceny oproti předchozímu koši (v prvním koši proto chybí) a `bucket_script` spočítá z hodnot v témže koši cenu na jednu stranu. Sourozenecká pipeline agregace `max_bucket` pak mezi všemi koši najde ten s největším nárůstem ceny. Dotaz filtruje (`bool` + `filter` + `exists`) jen dokumenty, které mají cenu i počet stran, protože agregace `avg` by jinak počítaly nad různě velkými množinami.
+
+Interpretace:
+Průměrná cena čísla vzrostla z 58 jenů (1960–1964) na 307 jenů (2015–2017), tedy zhruba 5,3×, a průměrný rozsah z 183 na 488 stran. Největší skok mezi sousedními pětiletími nastal mezi obdobími 1970–74 a 1975–79 (+58,5 jenů, `nejvetsi_narust` = klíč 1975). Cena za jednu stranu rostla jen do poloviny 70. let (0,32 → 0,61 jenů) a od roku 1975 se drží v úzkém pásmu 0,59–0,63 jenů. Rostoucí cena čísel po roce 1980 tedy odpovídá hlavně rostoucímu rozsahu čísel, ne zdražování stránek. Pozn.: `hits.total` ukazuje 10 000 s `relation: gte`, protože se výchozím nastavením počítají jen první tisíce shod; agregace se přesto počítají přes celou množinu (součet `doc_count` přes všechny koše je 15 200 čísel, která mají cenu i počet stran).
+
+==================================================================
+Dotaz 3  (Query DSL) – Wildcard vyhledávání děl podle vzoru názvu
+==================================================================
+Zadání:
+Které mangové seriály, jejichž název obsahuje „ヒーロー“ (hrdina), začíná „ONE“ nebo končí „コナン“, vyšly po roce 2009, jaký mají celkový rozsah ve stranách a které z jejich jednotlivých položek jsou nejdelší?
+
+Příkaz:
+GET /manga-obsah/_search
+{
+  "size": 3,
+  "_source": [
+    "title",
+    "creator_credit",
+    "issue_year",
+    "magazine_title",
+    "page_count"
+  ],
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "term": {
+            "content_type": "マンガ作品"
+          }
+        },
+        {
+          "range": {
+            "issue_year": {
+              "gte": 2010
+            }
+          }
+        }
+      ],
+      "should": [
+        {
+          "wildcard": {
+            "title.keyword": "*ヒーロー*"
+          }
+        },
+        {
+          "wildcard": {
+            "title.keyword": "ONE*"
+          }
+        },
+        {
+          "wildcard": {
+            "title.keyword": "*コナン"
+          }
+        }
+      ],
+      "minimum_should_match": 1
+    }
+  },
+  "sort": [
+    {
+      "page_count": "desc"
+    },
+    {
+      "issue_year": "desc"
+    },
+    {
+      "content_id": "asc"
+    }
+  ],
+  "aggs": {
+    "serialy": {
+      "terms": {
+        "field": "title.keyword",
+        "size": 5,
+        "order": {
+          "strany": "desc"
+        }
+      },
+      "aggs": {
+        "strany": {
+          "sum": {
+            "field": "page_count"
+          }
+        },
+        "polozek_prumer": {
+          "avg": {
+            "field": "page_count"
+          }
+        }
+      }
+    }
+  }
+}
+
+Výstup:
+// (z odpovědi vynecháno: took, timed_out, _shards)
+{
+  "hits": {
+    "total": {
+      "value": 200,
+      "relation": "eq"
+    },
+    "max_score": null,
+    "hits": [
+      {
+        "_index": "manga-obsah",
+        "_id": "S1915177",
+        "_score": null,
+        "_source": {
+          "creator_credit": "尾田栄一郎",
+          "magazine_title": "週刊少年ジャンプ",
+          "page_count": 57,
+          "issue_year": 2017,
+          "title": "ONE PIECE"
+        },
+        "sort": [
+          57,
+          2017,
+          "S1915177"
+        ]
+      },
+      {
+        "_index": "manga-obsah",
+        "_id": "S1865265",
+        "_score": null,
+        "_source": {
+          "creator_credit": "堀越耕平",
+          "magazine_title": "週刊少年ジャンプ",
+          "page_count": 51,
+          "issue_year": 2016,
+          "title": "僕のヒーローアカデミア"
+        },
+        "sort": [
+          51,
+          2016,
+          "S1865265"
+        ]
+      },
+      {
+        "_index": "manga-obsah",
+        "_id": "S1912338",
+        "_score": null,
+        "_source": {
+          "creator_credit": "尾田栄一郎",
+          "magazine_title": "週刊少年ジャンプ",
+          "page_count": 51,
+          "issue_year": 2016,
+          "title": "ONE PIECE"
+        },
+        "sort": [
+          51,
+          2016,
+          "S1912338"
+        ]
+      }
+    ]
+  },
+  "aggregations": {
+    "serialy": {
+      "doc_count_error_upper_bound": 0,
+      "sum_other_doc_count": 2,
+      "buckets": [
+        {
+          "key": "僕のヒーローアカデミア",
+          "doc_count": 79,
+          "strany": {
+            "value": 1468.0
+          },
+          "polozek_prumer": {
+            "value": 18.582278481012658
+          }
+        },
+        {
+          "key": "ONE PIECE",
+          "doc_count": 62,
+          "strany": {
+            "value": 1307.0
+          },
+          "polozek_prumer": {
+            "value": 21.080645161290324
+          }
+        },
+        {
+          "key": "名探偵コナン",
+          "doc_count": 52,
+          "strany": {
+            "value": 900.0
+          },
+          "polozek_prumer": {
+            "value": 17.307692307692307
+          }
+        },
+        {
+          "key": "ヒーローめし",
+          "doc_count": 2,
+          "strany": {
+            "value": 42.0
+          },
+          "polozek_prumer": {
+            "value": 21.0
+          }
+        },
+        {
+          "key": "僕のヒーローアカデミアすまっしゅ!!",
+          "doc_count": 3,
+          "strany": {
+            "value": 14.0
+          },
+          "polozek_prumer": {
+            "value": 4.666666666666667
+          }
+        }
+      ]
+    }
+  }
+}
+
+Vysvětlení:
+`wildcard` porovnává **neanalyzovaný** termín (`title.keyword`) se vzorem, kde `*` nahrazuje libovolný počet znaků. Právě proto se hledá v podpoli `.keyword`: v poli `title` typu `text` by japonský název byl rozdělen na jednotlivé znaky a vzor by nefungoval. Tři `wildcard` dotazy jsou v klauzuli `should` a `minimum_should_match: 1` požaduje, aby platil aspoň jeden z nich. Vzory začínající `*` jsou pomalé (musí projít všechny termíny), u malého indexu to nevadí. `filter` s `term` na `content_type` a `range` na `issue_year` omezí dotaz na mangové seriály po roce 2009 bez dopadu na skóre. `sort` podle `page_count` seřadí hity od nejdelší položky; při shodě rozhodne rok a nakonec `content_id`, aby bylo pořadí stabilní (bez třetího kritéria se pořadí položek se stejnou délkou i rokem mezi běhy měnilo). `_source` obsahuje `magazine_title`, tedy časopis doplněný při importu. Agregace `terms` nad `title.keyword` seskupí položky podle seriálu, podagregace `sum` a `avg` spočítají jejich celkový a průměrný rozsah a `order` seřadí seriály podle celkového počtu stran.
+
+Interpretace:
+Dotaz našel 200 položek mangových seriálů po roce 2009, jejichž název vyhovuje aspoň jednomu ze tří vzorů. Nejdelší jednotlivé položky mají 57 stran (ONE PIECE, 2017) a 51 stran (僕のヒーローアカデミア a ONE PIECE, 2016); všechny tři vyšly v časopise 週刊少年ジャンプ. Podle agregace zabírá nejvíce stran 僕のヒーローアカデミア (79 položek, 1 468 stran, průměr 18,6 strany na položku), následuje ONE PIECE (62 položek, 1 307 stran) a 名探偵コナン (52 položek, 900 stran). Vzor `*ヒーロー*` zachytil kromě hlavního seriálu i vedlejší tituly (ヒーローめし, 僕のヒーローアカデミアすまっしゅ!!), což u přesné shody `term` nebo fulltextu v japonštině bez analyzátoru nešlo. Zároveň je vidět omezení: vzor je citlivý na přesný zápis názvu a nenajde např. variantu s jiným písmem.
+
+==================================================================
+Dotaz 4  (Query DSL) – Fulltext s překlepy (fuzziness) a zvýrazněním
+==================================================================
+Zadání:
+Najít položky obsahu, jejichž podtitul odpovídá hledanému textu „conan secrt reprt“ i přes dva překlepy, zvýraznit nalezené shody a ukázat, které seriály a typy obsahu je obsahují.
+
+Příkaz:
+GET /manga-obsah/_search
+{
+  "size": 2,
+  "_source": [
+    "title",
+    "subtitle",
+    "content_type",
+    "issue_year"
+  ],
+  "query": {
+    "bool": {
+      "must": [
+        {
+          "match": {
+            "subtitle": {
+              "query": "conan secrt reprt",
+              "fuzziness": "AUTO",
+              "operator": "and"
+            }
+          }
+        }
+      ],
+      "should": [
+        {
+          "match_phrase": {
+            "subtitle": {
+              "query": "conan secret report",
+              "boost": 2
+            }
+          }
+        }
+      ],
+      "filter": [
+        {
+          "range": {
+            "issue_year": {
+              "gte": 2000
+            }
+          }
+        }
+      ]
+    }
+  },
+  "highlight": {
+    "fields": {
+      "subtitle": {}
+    },
+    "pre_tags": [
+      "<b>"
+    ],
+    "post_tags": [
+      "</b>"
+    ]
+  },
+  "aggs": {
+    "serial": {
+      "terms": {
+        "field": "title.keyword",
+        "size": 3
+      }
+    },
+    "typ_obsahu": {
+      "terms": {
+        "field": "content_type",
+        "size": 3
+      }
+    }
+  }
+}
+
+Výstup:
+// (z odpovědi vynecháno: took, timed_out, _shards)
+{
+  "hits": {
+    "total": {
+      "value": 41,
+      "relation": "eq"
+    },
+    "max_score": 68.37736,
+    "hits": [
+      {
+        "_index": "manga-obsah",
+        "_id": "S1869220",
+        "_score": 68.37736,
+        "_source": {
+          "title": "名探偵コナン",
+          "subtitle": "CONAN SECRET REPORT",
+          "content_type": "作品の情報",
+          "issue_year": 2016
+        },
+        "highlight": {
+          "subtitle": [
+            "<b>CONAN SECRET REPORT</b>"
+          ]
+        }
+      },
+      {
+        "_index": "manga-obsah",
+        "_id": "S1869600",
+        "_score": 68.37736,
+        "_source": {
+          "title": "名探偵コナン",
+          "subtitle": "CONAN SECRET REPORT",
+          "content_type": "作品の情報",
+          "issue_year": 2016
+        },
+        "highlight": {
+          "subtitle": [
+            "<b>CONAN SECRET REPORT</b>"
+          ]
+        }
+      }
+    ]
+  },
+  "aggregations": {
+    "serial": {
+      "doc_count_error_upper_bound": 0,
+      "sum_other_doc_count": 0,
+      "buckets": [
+        {
+          "key": "名探偵コナン",
+          "doc_count": 41
+        }
+      ]
+    },
+    "typ_obsahu": {
+      "doc_count_error_upper_bound": 0,
+      "sum_other_doc_count": 0,
+      "buckets": [
+        {
+          "key": "作品の情報",
+          "doc_count": 39
+        },
+        {
+          "key": "マンガ以外情報",
+          "doc_count": 1
+        },
+        {
+          "key": "マンガ賞・応募",
+          "doc_count": 1
+        }
+      ]
+    }
+  }
+}
+
+Vysvětlení:
+Pole `subtitle` je typu `text`, při indexaci prošlo analyzátorem `standard` (malá písmena, dělení na slova), takže latinské slovo „SECRET“ je uloženo jako `secret`. `match` s `fuzziness: "AUTO"` toleruje překlepy podle délky slova (3–5 znaků: 1 editace, víc: 2; pomocí Levenshteinovy vzdálenosti), takže „secrt“ najde „secret“ a „reprt“ najde „report“. `operator: "and"` požaduje všechna tři slova. Klauzule `should` s `match_phrase` (přesná fráze) přidá skóre dokumentům, kde je fráze správně napsaná v celku (`boost: 2`), takže přesné shody jsou řazeny před těmi s překlepem; v `bool` s `must` by `should` jinak skóre pouze zvyšovalo a nevyřazovalo dokumenty. `filter` s `range` omezí dobu vydání. `highlight` označí v podtitulu nalezené termíny a dvě agregace `terms` ukáží, ve kterých seriálech a typech obsahu se shoda vyskytuje.
+
+Interpretace:
+Dotaz našel 41 shod (všechny mají stejný podtitul „CONAN SECRET REPORT“ u seriálu 名探偵コナン, z let 2016 a 2017: 20 + 21 položek) i přes dva překlepy ve vstupu. Zvýraznění (`<b>…</b>`) ukazuje, že se našel celý správně zapsaný text. Skóre 68,4 je vysoké, protože se k fuzzy shodě přičetlo skóre přesné fráze (`match_phrase` s `boost: 2`). Agregace ukazuje, že rubrika je v obsahu časopisu popsána hlavně jako „作品の情報“ (informace o díle, 39 ze 41 položek), po jedné shodě mají „マンガ以外情報“ a „マンガ賞・応募“. Praktický význam: uživatel hledající rubriku podle přibližného zápisu ji najde bez znalosti přesného pravopisu. Omezení: fuzzy shoda funguje jen pro latinku; v japonském textu standardní analyzér dělí po znacích a překlepy se tak nedají tolerovat stejným způsobem.
+
+==================================================================
+Dotaz 5  (Query DSL) – Podíl stran vlastních mangových děl podle časopisu (filter agregace a pipeline)
+==================================================================
+Zadání:
+Kolik stran obsahu připadá na jednotlivé časopisy a jakou část z toho tvoří vlastní mangové seriály (typ „マンガ作品“) oproti ostatnímu obsahu (reklamy, soutěže, rubriky)? Které časopisy mají aspoň 94 % komiksových stran a který z nich má podíl nejvyšší?
+
+Příkaz:
+GET /manga-obsah/_search?filter_path=hits.total,aggregations
+{
+  "size": 0,
+  "query": {
+    "exists": {
+      "field": "page_count"
+    }
+  },
+  "aggs": {
+    "casopisy": {
+      "terms": {
+        "field": "magazine_title",
+        "size": 9,
+        "order": {
+          "strany_celkem": "desc"
+        }
+      },
+      "aggs": {
+        "strany_celkem": {
+          "sum": {
+            "field": "page_count"
+          }
+        },
+        "komiks": {
+          "filter": {
+            "term": {
+              "content_type": "マンガ作品"
+            }
+          },
+          "aggs": {
+            "strany": {
+              "sum": {
+                "field": "page_count"
+              }
+            }
+          }
+        },
+        "podil_komiksu_pct": {
+          "bucket_script": {
+            "buckets_path": {
+              "k": "komiks>strany",
+              "c": "strany_celkem"
+            },
+            "script": "Math.round(1000.0 * params.k / params.c) / 10.0"
+          }
+        },
+        "min_94_pct": {
+          "bucket_selector": {
+            "buckets_path": {
+              "p": "podil_komiksu_pct"
+            },
+            "script": "params.p >= 94"
+          }
+        }
+      }
+    },
+    "nejvyssi_podil": {
+      "max_bucket": {
+        "buckets_path": "casopisy>podil_komiksu_pct"
+      }
+    }
+  }
+}
+
+Výstup:
+{
+  "hits": {
+    "total": {
+      "value": 10000,
+      "relation": "gte"
+    }
+  },
+  "aggregations": {
+    "casopisy": {
+      "doc_count_error_upper_bound": 0,
+      "sum_other_doc_count": 0,
+      "buckets": [
+        {
+          "key": "週刊少年マガジン",
+          "doc_count": 2942,
+          "strany_celkem": {
+            "value": 33798.0
+          },
+          "komiks": {
+            "doc_count": 1792,
+            "strany": {
+              "value": 31910.0
+            }
+          },
+          "podil_komiksu_pct": {
+            "value": 94.4
+          }
+        },
+        {
+          "key": "週刊少年サンデー",
+          "doc_count": 2774,
+          "strany_celkem": {
+            "value": 32308.0
+          },
+          "komiks": {
+            "doc_count": 1795,
+            "strany": {
+              "value": 30648.0
+            }
+          },
+          "podil_komiksu_pct": {
+            "value": 94.9
+          }
+        },
+        {
+          "key": "なかよし",
+          "doc_count": 618,
+          "strany_celkem": {
+            "value": 10961.0
+          },
+          "komiks": {
+            "doc_count": 397,
+            "strany": {
+              "value": 10350.0
+            }
+          },
+          "podil_komiksu_pct": {
+            "value": 94.4
+          }
+        },
+        {
+          "key": "グランドジャンプ",
+          "doc_count": 653,
+          "strany_celkem": {
+            "value": 8560.0
+          },
+          "komiks": {
+            "doc_count": 429,
+            "strany": {
+              "value": 8298.0
+            }
+          },
+          "podil_komiksu_pct": {
+            "value": 96.9
+          }
+        },
+        {
+          "key": "グランドジャンプPREMIUM",
+          "doc_count": 110,
+          "strany_celkem": {
+            "value": 2228.0
+          },
+          "komiks": {
+            "doc_count": 67,
+            "strany": {
+              "value": 2175.0
+            }
+          },
+          "podil_komiksu_pct": {
+            "value": 97.6
+          }
+        }
+      ]
+    },
+    "nejvyssi_podil": {
+      "value": 97.6,
+      "keys": [
+        "グランドジャンプPREMIUM"
+      ]
+    }
+  }
+}
+
+Vysvětlení:
+Agregace `terms` nad `magazine_title` (keyword; v obsahu ho při importu doplňuje Logstash ze slovníku `issue_casopis.json`, tedy z tabulky časopisů přes `issue_id`) vytvoří bucket pro každý z 9 časopisů, které mají obsah (`size: 9`, takže se žádný nevynechá; `order` podle podagregace `strany_celkem`). V každém bucketu počítá `sum` všechny stránky a **`filter` agregace** `komiks` omezí vnořenou `sum` jen na položky typu „マンガ作品“. Pipeline `bucket_script` dosadí obě hodnoty (cesta `komiks>strany` vede do vnořené agregace) do skriptu a spočítá podíl v procentech. `bucket_selector` odstraní z odpovědi časopisy s podílem pod 94 %. Sourozenecká pipeline `max_bucket` pak mezi zbylými buckety najde nejvyšší podíl. Dotaz vyžaduje existenci `page_count` (`exists`), protože položky bez stránkování nelze sečíst. Pozor: `bucket_selector` mění jen výstup, počty a součty ostatních časopisů se tím nemění.
+
+Interpretace:
+Z devíti časopisů projde filtrem „aspoň 94 % stran tvoří vlastní manga“ pět: グランドジャンプPREMIUM (97,6 %, 2 228 stran), グランドジャンプ (96,9 %, 8 560 stran), 週刊少年サンデー (94,9 %, 32 308 stran), 週刊少年マガジン (94,4 %, 33 798 stran) a なかよし (94,4 %, 10 961 stran). Čtyři časopisy `bucket_selector` z odpovědi odstranil (v dotazu bez selectoru mají podíl 87,4–93,6 %): ジャンプSQ. 93,6 %, 週刊少年チャンピオン 92,9 %, ちゃお 89,0 % a 週刊少年ジャンプ 87,4 %. `max_bucket` označí グランドジャンプPREMIUM s nejvyšším podílem. Interpretace: vlastní manga tvoří ve všech časopisech 87–98 % stran, zbytek (rubriky, soutěže, reklamy, obálky) jen 2–13 %. Nejméně komiksu, a tedy nejvíc doprovodného obsahu, má 週刊少年ジャンプ (4 436 z 35 072 stran, tedy 12,6 %), nejvíc komiksu naopak měsíčník グランドジャンプPREMIUM. Počet 5 prošlých časopisů je dán prahem 94 %, ne rozložením dat. Obsah pochází jen z 9 časopisů a z let 2016–2017, jde tedy o úzký výsek katalogu.
+
+==================================================================
+Dotaz 6  (ES|QL) – ES|QL: LOOKUP JOIN čísel s časopisy a statistika podle periodicity
+==================================================================
+Zadání:
+Jak často vycházejí časopisy, z nichž pocházejí čísla od roku 1980, a jaká je podle periodicity průměrná cena a rozsah čísla? (Periodicita je v indexu časopisů, cena a rozsah v indexu čísel, takže je třeba oba indexy spojit.)
+
+Příkaz:
+POST /_query?format=txt
+{
+  "query": """
+FROM manga-cisla
+| WHERE issue_year >= 1980 AND price_yen IS NOT NULL
+| LOOKUP JOIN manga-casopisy ON magazine_id
+| EVAL periodicita = COALESCE(periodicity, "neuvedeno")
+| STATS cisel = COUNT(*), prum_cena = ROUND(AVG(price_yen), 1), prum_stran = ROUND(AVG(pages), 0), casopisu = COUNT_DISTINCT(magazine_id) BY periodicita
+| SORT cisel DESC
+| LIMIT 10
+"""
+}
+
+Výstup:
+     cisel     |   prum_cena   |  prum_stran   |   casopisu    |  periodicita  
+---------------+---------------+---------------+---------------+---------------
+7779           |215.2          |423.0          |5              |weekly         
+2605           |363.7          |421.0          |8              |monthly        
+48             |319.9          |414.0          |1              |semimonthly    
+12             |386.7          |468.0          |1              |neuvedeno      
+1              |480.0          |348.0          |1              |irregular      
+
+
+Vysvětlení:
+`LOOKUP JOIN` spojí každý řádek z `manga-cisla` s řádkem z indexu `manga-casopisy` podle `magazine_id` (jako SQL LEFT JOIN): pravý index musí být v **lookup módu** (`"index.mode": "lookup"` v šabloně, 1 shard), proto má `manga-casopisy` takové nastavení. `WHERE` filtruje už před spojením; `IS NOT NULL` vyloučí čísla bez ceny. `EVAL` s `COALESCE` nahradí chybějící periodicitu textem „neuvedeno“, `STATS … BY` seskupí řádky podle periodicity a spočítá počet, průměrnou cenu a rozsah (`ROUND(AVG(…))`) a počet různých časopisů (`COUNT_DISTINCT`). `SORT` a `LIMIT` seřadí a omezí výstup. Celý dotaz je jedna řada příkazů spojených `|` (pipe) a vrací tabulku (`format=txt`).
+
+Interpretace:
+Většina čísel od roku 1980 pochází z týdeníků (7 779 čísel z pěti časopisů, průměrně 215 jenů), následují měsíčníky (2 605 čísel z osmi časopisů, průměrně 364 jenů). Měsíčníky jsou tedy o 69 % dražší, i když mají stejný průměrný rozsah (421 vs. 423 stran). Poloměsíčníky (48 čísel, jeden časopis) stály 320 jenů; 12 čísel jednoho časopisu nemá uvedenou periodicitu a jedno číslo nepravidelného časopisu stálo 480 jenů. Z toho plyne, že cenu určuje hlavně periodicita (frekvence vydávání), nikoli počet stran.
+
+**Srovnání s Query DSL (kroky 6a a 6b níže).** V Query DSL (Elasticsearch obecně) neexistuje join mezi indexy. Stejná otázka se musí řešit dvěma dotazy a spojením v aplikaci: (6a) agregace `terms` podle `magazine_id` v indexu čísel vrátí 16 časopisů s průměrnou cenou a rozsahem, (6b) `terms` dotaz na index časopisů vrátí jejich `periodicity`; seskupení podle periodicity a vážený průměr (podle počtu čísel) už musí spočítat klient. Takto spočítané hodnoty jsou shodné s ES|QL (weekly 7 779 čísel / 215,2 jenů / 423 stran; monthly 2 605 / 363,7 / 421; semimonthly 48 / 319,9 / 414; neuvedeno 12 / 386,7 / 468; irregular 1 / 480,0 / 348), jen vyžadují ručně napsané spojení. Alternativou v DSL je denormalizace (zapsat periodicitu do dokumentů čísel už při importu, jako se to u obsahu dělá s rokem a vydavatelem), pak stačí jediná agregace `terms`. Výhody ES|QL: čitelná syntaxe podobná SQL, join, `EVAL`/`COALESCE` a statistiky v jednom dotazu, výsledek rovnou jako tabulka. Nevýhody: pravý index musí být v lookup módu (jeden shard, vhodný jen pro menší číselníky) a ES|QL nemá tak bohaté fulltextové možnosti (např. `fuzziness`, `highlight`, vlastní skórování) jako Query DSL.
+
+==================================================================
+Dotaz 6a  (Query DSL) – Ekvivalent v Query DSL – krok 1: agregace podle časopisu
+==================================================================
+Zadání:
+(srovnání k dotazu 6) Query DSL nemá join: nejdřív se agreguje podle `magazine_id` v indexu čísel…
+
+Příkaz:
+GET /manga-cisla/_search
+{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "issue_year": {
+              "gte": 1980
+            }
+          }
+        },
+        {
+          "exists": {
+            "field": "price_yen"
+          }
+        }
+      ]
+    }
+  },
+  "aggs": {
+    "casopis": {
+      "terms": {
+        "field": "magazine_id",
+        "size": 100
+      },
+      "aggs": {
+        "prum_cena": {
+          "avg": {
+            "field": "price_yen"
+          }
+        },
+        "prum_stran": {
+          "avg": {
+            "field": "pages"
+          }
+        }
+      }
+    }
+  }
+}
+
+Výstup:
+// (z odpovědi vynecháno: took, timed_out, _shards)
+{
+  "hits": {
+    "total": {
+      "value": 10000,
+      "relation": "gte"
+    },
+    "max_score": null,
+    "hits": []
+  },
+  "aggregations": {
+    "casopis": {
+      "doc_count_error_upper_bound": 0,
+      "sum_other_doc_count": 0,
+      "buckets": [
+        {
+          "key": "C120282",
+          "doc_count": 1838,
+          "prum_cena": {
+            "value": 215.03264417845483
+          },
+          "prum_stran": {
+            "value": 415.21187363834423
+          }
+        },
+        {
+          "key": "C119033",
+          "doc_count": 1834,
+          "prum_cena": {
+            "value": 215.47491821155944
+          },
+          "prum_stran": {
+            "value": 438.5627729257642
+          }
+        },
+        {
+          "key": "C117607",
+          "doc_count": 1832,
+          "prum_cena": {
+            "value": 214.38482532751092
+          },
+          "prum_stran": {
+            "value": 427.30592105263156
+          }
+        },
+        "... dalších 13 bucketů (celkem 16 časopisů)"
+      ]
+    }
+  }
+}
+
+Vysvětlení:
+Součást srovnání k dotazu 6 (viz Interpretace dotazu 6): Query DSL nemá join, proto se otázka rozpadá na dva dotazy. Krok 6a agreguje čísla podle časopisu (`terms` na `magazine_id`, podagregace `avg`).
+
+Interpretace:
+Výsledek 6a: 16 časopisů s počtem čísel od roku 1980 a průměrnou cenou a stránkováním; samotný výstup neobsahuje periodicitu, tu přidává až krok 6b.
+
+==================================================================
+Dotaz 6b  (Query DSL) – Ekvivalent v Query DSL – krok 2: periodicita časopisů
+==================================================================
+Zadání:
+(srovnání k dotazu 6) …potom se zvlášť načte periodicita těchto časopisů z indexu časopisů a spojení (seskupení podle periodicity, vážený průměr) se musí provést v aplikaci.
+
+Příkaz:
+GET /manga-casopisy/_search
+{
+  "size": 100,
+  "_source": [
+    "periodicity"
+  ],
+  "query": {
+    "terms": {
+      "magazine_id": [
+        "C120282",
+        "C119033",
+        "C117607",
+        "C119459",
+        "C120648",
+        "C120302",
+        "C118624",
+        "C120484",
+        "C117988",
+        "C119888",
+        "C119209",
+        "C119495",
+        "C119734",
+        "C118989",
+        "C119735",
+        "C118991"
+      ]
+    }
+  }
+}
+
+Výstup:
+// (z odpovědi vynecháno: took, timed_out, _shards)
+{
+  "hits": {
+    "total": {
+      "value": 16,
+      "relation": "eq"
+    },
+    "max_score": 1.0,
+    "hits": [
+      {
+        "_index": "manga-casopisy",
+        "_id": "C118989",
+        "_score": 1.0,
+        "_source": {
+          "periodicity": "monthly"
+        }
+      },
+      {
+        "_index": "manga-casopisy",
+        "_id": "C118991",
+        "_score": 1.0,
+        "_source": {
+          "periodicity": "irregular"
+        }
+      },
+      {
+        "_index": "manga-casopisy",
+        "_id": "C119033",
+        "_score": 1.0,
+        "_source": {
+          "periodicity": "weekly"
+        }
+      },
+      "... dalších 13 časopisů (celkem 16)"
+    ]
+  }
+}
+
+Vysvětlení:
+Součást srovnání k dotazu 6 (viz Interpretace dotazu 6): Query DSL nemá join, proto se otázka rozpadá na dva dotazy. Krok 6b načte z indexu časopisů pole `periodicity` pro nalezených 16 časopisů (`terms` dotaz na `magazine_id`); spojení obou výsledků a vážený průměr podle periodicity se pak počítá v aplikaci.
+
+Interpretace:
+Výsledek 6b: 16 časopisů a jejich periodicita (hodnota `weekly`, `monthly`, `semimonthly`, `irregular` nebo chybí). Spojením s výsledkem 6a a vážením podle počtu čísel vznikne stejná tabulka jako v dotazu 6.

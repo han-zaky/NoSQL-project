@@ -1,0 +1,70 @@
+{
+  "index_patterns": [
+    "manga-cisla"
+  ],
+  "priority": 500,
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 1,
+      "refresh_interval": "1s"
+    },
+    "mappings": {
+      "dynamic": "strict",
+      "properties": {
+        "issue_id": {
+          "type": "keyword"
+        },
+        "magazine_id": {
+          "type": "keyword"
+        },
+        "title": {
+          "type": "text",
+          "fields": {
+            "keyword": {
+              "type": "keyword",
+              "ignore_above": 256
+            }
+          }
+        },
+        "issue_date": {
+          "type": "date",
+          "format": "yyyy-MM-dd"
+        },
+        "issue_year": {
+          "type": "integer"
+        },
+        "issue_no": {
+          "type": "integer"
+        },
+        "issue_label": {
+          "type": "keyword"
+        },
+        "volume_label": {
+          "type": "keyword"
+        },
+        "total_no": {
+          "type": "integer"
+        },
+        "publisher": {
+          "type": "keyword"
+        },
+        "price_yen": {
+          "type": "integer"
+        },
+        "pages": {
+          "type": "integer"
+        },
+        "height_cm": {
+          "type": "float"
+        },
+        "width_cm": {
+          "type": "float"
+        }
+      }
+    }
+  },
+  "_meta": {
+    "popis": "Composable Index Template pro kolekci cisla (semestrální práce, katalog manga časopisů)"
+  }
+}

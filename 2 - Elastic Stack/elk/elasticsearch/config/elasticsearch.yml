@@ -1,0 +1,16 @@
+# Konfigurace jednouzlového clusteru Elasticsearch (1. uzel = master + data + ingest).
+cluster.name: manga-cluster
+node.name: es01
+network.host: 0.0.0.0
+# jeden uzel: bez hledání dalších uzlů, bez bootstrap kontrol clusteru
+discovery.type: single-node
+
+# Zabezpečení MUSÍ zůstat zapnuté (autentizace i autorizace); hesla se nastavují službou setup
+xpack.security.enabled: true
+# Na jednom uzlu je TLS volitelné: HTTP i transport běží bez šifrování uvnitř Docker sítě.
+# (Explicitní nastavení také vypne automatické generování certifikátů při prvním startu.)
+xpack.security.http.ssl.enabled: false
+xpack.security.transport.ssl.enabled: false
+
+# bezplatná (basic) licence
+xpack.license.self_generated.type: basic

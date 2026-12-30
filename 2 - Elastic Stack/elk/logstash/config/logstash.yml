@@ -1,0 +1,7 @@
+# Základní nastavení Logstash (pipelines se registrují v pipelines.yml)
+api.http.host: 0.0.0.0
+# bez monitorování do Elasticsearch (nepotřebujeme a uživatel logstash_writer má jen minimální práva)
+xpack.monitoring.enabled: false
+# pole bez ECS prefixů (path, host, message), aby je šlo jednoznačně odstranit
+pipeline.ecs_compatibility: disabled
+log.level: info

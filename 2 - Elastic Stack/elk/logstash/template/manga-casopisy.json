@@ -1,0 +1,75 @@
+{
+  "index_patterns": [
+    "manga-casopisy"
+  ],
+  "priority": 500,
+  "template": {
+    "settings": {
+      "index.mode": "lookup",
+      "number_of_shards": 1,
+      "number_of_replicas": 1,
+      "refresh_interval": "1s"
+    },
+    "mappings": {
+      "dynamic": "strict",
+      "properties": {
+        "magazine_id": {
+          "type": "keyword"
+        },
+        "title": {
+          "type": "text",
+          "fields": {
+            "keyword": {
+              "type": "keyword",
+              "ignore_above": 256
+            }
+          }
+        },
+        "publisher": {
+          "type": "keyword"
+        },
+        "pub_place": {
+          "type": "keyword"
+        },
+        "periodicity": {
+          "type": "keyword"
+        },
+        "periodicity_label": {
+          "type": "keyword"
+        },
+        "first_issue_date": {
+          "type": "date",
+          "format": "yyyy-MM-dd||yyyy-MM||yyyy"
+        },
+        "first_issue_year": {
+          "type": "integer"
+        },
+        "first_issue_date_precision": {
+          "type": "keyword"
+        },
+        "last_issue_date": {
+          "type": "date",
+          "format": "yyyy-MM-dd||yyyy-MM||yyyy"
+        },
+        "last_issue_year": {
+          "type": "integer"
+        },
+        "last_issue_date_precision": {
+          "type": "keyword"
+        },
+        "language": {
+          "type": "keyword"
+        },
+        "issn": {
+          "type": "keyword"
+        },
+        "jpno": {
+          "type": "keyword"
+        }
+      }
+    }
+  },
+  "_meta": {
+    "popis": "Composable Index Template pro kolekci casopisy (semestrální práce, katalog manga časopisů)"
+  }
+}

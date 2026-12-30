@@ -1,0 +1,824 @@
+Každý dotaz obsahuje: číslo a zadání v přirozeném jazyce, přesný příkaz (spustitelný bez úprav),
+výstup z konzole, vysvětlení použitých příkazů a interpretaci výsledku.
+Alespoň 3 dotazy pracují s clusterem (distribuce dat, výpadek uzlu, konzistence/replikace).
+
+Dotazy 1-11 jsou analytické (agregace nad kolekcemi sklady, produkty, pohyby_zasob).
+Dotazy 12-19 pracují s clusterem (distribuce dat, targeted vs. scatter-gather, výpadek uzlu, replikace,
+analyzeShardKey, validace schématu, latence vs. konzistence, uzly a replication lag).
+
+------------------------------------------------------------------
+Jak dotazy spouštět (cluster musí běžet: docker compose up -d)
+------------------------------------------------------------------
+Dotazy 1-13 a 16-19 se zadávají v mongosh připojeném na router mongos. Přihlašovací údaje jsou v kontejneru
+jako proměnné MONGO_ROOT_USER / MONGO_ROOT_PASS (z .env), takže příkaz je stejný na Windows i Linuxu:
+
+  docker exec -it mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@localhost:27017/pivo?authSource=admin"'
+
+Kód dotazu se vloží do mongosh (v dotazech 1-13 je to vždy jeden výraz / blok) a výstup se vypíše
+přímo do konzole. Dotazy 14 a 15 používají příkazy z hostitelského shellu (docker compose stop/start, spouští se ve složce s docker-compose.yml).
+Po každém dotazu 14 a 15 je cluster vrácen do původního stavu (testovací dokumenty smazány).
+Data: pivo.sklady (14), pivo.produkty (300), pivo.pohyby_zasob (10 000, sharded podle {sklad_id, cas}).
+Množství (mnozstvi) je v baleních (keg / bedna / tácek) a je znaménkové: příjem +, výdej -.
+
+==================================================================
+Dotaz 1
+==================================================================
+Zadání:
+Kolik pohybů zásob je v databázi podle typu, jaké je celkové a průměrné množství?
+Sedí bilance (příjmy vs. výdeje, přesuny)?
+
+Příkaz:
+db.pohyby_zasob.aggregate([
+  { $group: { _id: "$typ", pocet: { $sum: 1 }, celkem_ks: { $sum: "$mnozstvi" }, prumer_ks: { $avg: "$mnozstvi" } } },
+  { $project: { _id: 0, typ: "$_id", pocet: 1, celkem_ks: 1, prumer_ks: { $round: ["$prumer_ks", 1] } } },
+  { $sort: { pocet: -1 } }
+])
+
+Výstup:
+[
+  { pocet: 5500, celkem_ks: -70162, typ: 'VYDEJ', prumer_ks: -12.8 },
+  { pocet: 2300, celkem_ks: 181244, typ: 'PRIJEM', prumer_ks: 78.8 },
+  { pocet: 850, celkem_ks: -27199, typ: 'PRESUN_ODCHOZI', prumer_ks: -32 },
+  { pocet: 850, celkem_ks: 27199, typ: 'PRESUN_PRIJATY', prumer_ks: 32 },
+  { pocet: 500, celkem_ks: -1051, typ: 'KOREKCE', prumer_ks: -2.1 }
+]
+
+Vysvětlení:
+$group seskupí pohyby podle pole typ a spočítá počet ($sum: 1), součet a průměr množství. $project
+přejmenuje _id na typ a zaokrouhlí průměr ($round) na jedno desetinné místo. $sort seřadí od
+nejčastějšího typu. Dotaz čte celou kolekci, proto jde na všechny tři shardy (scatter-gather)
+a mongos výsledky sloučí.
+
+Interpretace:
+Převažují výdeje (55 %), příjmy jsou řidší, ale větší (průměrně 79 ks proti 13 ks u výdeje).
+Přesuny mezi sklady se přesně vyrovnají (-27 199 odchozí vs. +27 199 přijaté), takže při přesunech
+žádné zboží nevzniká ani nezaniká. Celkový přírůstek zásob je 181 244 - 70 162 - 1 051 = 110 031 ks.
+Korekce jsou v součtu záporné (inventurní ztráty převažují nad přebytky).
+
+==================================================================
+Dotaz 2
+==================================================================
+Zadání:
+Které 5 skladů vydalo nejvíce zboží? Zobrazit město a typ skladu.
+
+Příkaz:
+db.pohyby_zasob.aggregate([
+  { $match: { typ: "VYDEJ" } },
+  { $group: { _id: "$sklad_id", vydeju: { $sum: 1 }, vydano_ks: { $sum: { $abs: "$mnozstvi" } } } },
+  { $lookup: { from: "sklady", localField: "_id", foreignField: "_id", as: "s" } },
+  { $unwind: "$s" },
+  { $project: { _id: 0, sklad_id: "$_id", mesto: "$s.mesto", typ: "$s.typ", vydeju: 1, vydano_ks: 1 } },
+  { $sort: { vydano_ks: -1 } },
+  { $limit: 5 }
+])
+
+Výstup:
+[
+  { vydeju: 581, vydano_ks: 7420, sklad_id: 'S06', mesto: 'Hradec Králové', typ: 'regionální' },
+  { vydeju: 526, vydano_ks: 7281, sklad_id: 'S05', mesto: 'České Budějovice', typ: 'regionální' },
+  { vydeju: 496, vydano_ks: 6695, sklad_id: 'S07', mesto: 'Liberec', typ: 'regionální' },
+  { vydeju: 554, vydano_ks: 6276, sklad_id: 'S03', mesto: 'Plzeň', typ: 'regionální' },
+  { vydeju: 476, vydano_ks: 5919, sklad_id: 'S14', mesto: 'Mladá Boleslav', typ: 'regionální' }
+]
+
+Vysvětlení:
+$match odfiltruje jen výdeje. $group sečte absolutní hodnotu množství ($abs, protože výdeje jsou
+záporné) za sklad. $lookup je „join“ na kolekci sklady (podle _id), $unwind rozbalí jednoprvkové pole
+výsledku lookupu. $project vybere výsledná pole, $sort + $limit vezmou pětici nejvyšších.
+
+Interpretace:
+Prvních pět míst obsadily regionální sklady (Hradec Králové, České Budějovice, Liberec, Plzeň,
+Mladá Boleslav) – dodávají přímo hospodám a restauracím. Centrální sklady (Praha, Brno) slouží
+hlavně jako zdroj pro přesuny do regionů (viz dotaz 10). Počet výdejů a objem nejsou plně
+korelované: Plzeň má víc výdejů než Liberec, ale menší objem (menší průměrná dodávka).
+
+==================================================================
+Dotaz 3
+==================================================================
+Zadání:
+Které aktivní produkty mají ve skladu aktuální stav pod minimální zásobou? Zobrazit 5 největších
+deficitů (stav se počítá jako součet všech znaménkových pohybů za dvojici sklad + SKU).
+
+Příkaz:
+db.pohyby_zasob.aggregate([
+  { $group: { _id: { sklad: "$sklad_id", sku: "$sku" }, stav: { $sum: "$mnozstvi" } } },
+  { $lookup: { from: "produkty", localField: "_id.sku", foreignField: "_id", as: "p" } },
+  { $unwind: "$p" },
+  { $match: { "p.aktivni": true, $expr: { $lt: ["$stav", "$p.min_zasoba"] } } },
+  { $project: { _id: 0, sklad: "$_id.sklad", sku: "$_id.sku", nazev: "$p.nazev", stav: 1, min_zasoba: "$p.min_zasoba", deficit: { $subtract: ["$p.min_zasoba", "$stav"] } } },
+  { $sort: { deficit: -1, sklad: 1, sku: 1 } },
+  { $limit: 5 }
+])
+
+Výstup:
+[
+  { stav: 0, sklad: 'S01', sku: 'PIV-0299', nazev: 'Kovárna Speciál 16° bedna 20×0,5 l', min_zasoba: 80, deficit: 80 },
+  { stav: 0, sklad: 'S07', sku: 'PIV-0299', nazev: 'Kovárna Speciál 16° bedna 20×0,5 l', min_zasoba: 80, deficit: 80 },
+  { stav: 0, sklad: 'S08', sku: 'PIV-0299', nazev: 'Kovárna Speciál 16° bedna 20×0,5 l', min_zasoba: 80, deficit: 80 },
+  { stav: 0, sklad: 'S10', sku: 'PIV-0299', nazev: 'Kovárna Speciál 16° bedna 20×0,5 l', min_zasoba: 80, deficit: 80 },
+  { stav: 0, sklad: 'S11', sku: 'PIV-0299', nazev: 'Kovárna Speciál 16° bedna 20×0,5 l', min_zasoba: 80, deficit: 80 }
+]
+
+Vysvětlení:
+Nejprve $group spočítá stav zásob za každou dvojici (sklad, SKU) jako součet znaménkových množství.
+$lookup připojí produkt, $match ponechá jen aktivní produkty (p.aktivni) a pomocí $expr porovná
+dva atributy téhož dokumentu (stav < min_zasoba) – bez $expr by nešlo porovnat pole mezi sebou.
+Deficit je rozdíl minima a stavu, $sort a $limit vybere největší (při shodě deficitu rozhoduje sklad a SKU,
+aby bylo pořadí při každém spuštění stejné).
+
+Interpretace:
+Nejvyšší deficit (80 ks) mají dvojice, kde se stav po všech pohybech rovná 0 – zboží (PIV-0299)
+se vyskladnilo celé a nebylo doplněno, přitom minimální zásoba je 80. Produkt je tedy
+kandidátem na okamžité doplnění ve všech skladech, kde se objeví. Dotaz je základem
+pro automatické objednávky (reorder point).
+
+==================================================================
+Dotaz 4
+==================================================================
+Zadání:
+Najít pohyby, jejichž SKU neexistuje v kolekci produkty (osiřelé reference – v MongoDB nejsou
+cizí klíče, takže integritu je třeba kontrolovat dotazem).
+
+Příkaz:
+db.pohyby_zasob.aggregate([
+  { $lookup: { from: "produkty", localField: "sku", foreignField: "_id", as: "p" } },
+  { $match: { p: { $size: 0 } } },
+  { $group: { _id: "$sku", pohybu: { $sum: 1 }, sklady: { $addToSet: "$sklad_id" } } },
+  { $set: { sklady: { $sortArray: { input: "$sklady", sortBy: 1 } } } },
+  { $sort: { pohybu: -1, _id: 1 } },
+  { $limit: 5 }
+])
+
+Výstup:
+[
+  { _id: 'PIV-0903', pohybu: 14, sklady: ['S01', 'S02', 'S03', 'S05', 'S06', 'S08', 'S10', 'S13', 'S14'] },
+  { _id: 'PIV-0901', pohybu: 8, sklady: ['S01', 'S02', 'S03', 'S05', 'S08', 'S10', 'S14'] },
+  { _id: 'PIV-0902', pohybu: 8, sklady: ['S03', 'S04', 'S06', 'S07', 'S08', 'S10'] }
+]
+
+Vysvětlení:
+$lookup připojí k pohybu odpovídající produkt; když žádný neexistuje, pole p je prázdné. $match
+s $size: 0 takové pohyby ponechá. $group je seskupí podle SKU, spočítá pohyby a pomocí $addToSet
+vypíše množinu dotčených skladů (bez duplicit), $set + $sortArray ji seřadí, aby byl výstup stabilní.
+
+Interpretace:
+Existují 3 neexistující SKU (PIV-0901 až PIV-0903) s celkem 30 pohyby v 11 různých skladech.
+Jde o záměrně vložené nekonzistence (datová kvalita), které by relační DB díky cizímu klíči
+odmítla. V MongoDB je nutné je odhalit dotazem a opravit/ošetřit v aplikaci. Tyto záznamy je nutné
+vyloučit z reportů (dotazy 3, 7 a 8 je díky $unwind po $lookup automaticky vynechají).
+
+==================================================================
+Dotaz 5
+==================================================================
+Zadání:
+Kolik pohybů v jednotlivých typech nemá vyplněný doklad a jaký je to podíl?
+
+Příkaz:
+db.pohyby_zasob.aggregate([
+  { $group: { _id: "$typ", celkem: { $sum: 1 }, bez_dokladu: { $sum: { $cond: [{ $eq: [{ $type: "$doklad" }, "missing"] }, 1, 0] } } } },
+  { $project: { _id: 0, typ: "$_id", celkem: 1, bez_dokladu: 1, podil_pct: { $round: [{ $multiply: [{ $divide: ["$bez_dokladu", "$celkem"] }, 100] }, 2] } } },
+  { $sort: { podil_pct: -1 } }
+])
+
+Výstup:
+[
+  { celkem: 850, bez_dokladu: 17, typ: 'PRESUN_PRIJATY', podil_pct: 2 },
+  { celkem: 5500, bez_dokladu: 106, typ: 'VYDEJ', podil_pct: 1.93 },
+  { celkem: 2300, bez_dokladu: 36, typ: 'PRIJEM', podil_pct: 1.57 },
+  { celkem: 500, bez_dokladu: 7, typ: 'KOREKCE', podil_pct: 1.4 },
+  { celkem: 850, bez_dokladu: 9, typ: 'PRESUN_ODCHOZI', podil_pct: 1.06 }
+]
+
+Vysvětlení:
+Operátor $type vrací "missing", pokud pole v dokumentu vůbec není (na rozdíl od null) – to je
+rozdíl oproti SQL, kde je chybějící hodnota vždy NULL. $cond přičte 1 jen pro dokumenty
+bez dokladu. Podíl se spočítá v $project jako (bez_dokladu / celkem) × 100.
+
+Interpretace:
+Doklad chybí celkem u 175 pohybů (1,75 %), nejvíce u přijatých přesunů (2 %). Jelikož pole doklad
+není ve schématu povinné (flexibilní schéma), validace tyto záznamy propustila. Pro účetní
+audit by bylo potřeba doklad doplnit, případně ho ve validaci udělat povinným pro daný typ pohybu.
+
+==================================================================
+Dotaz 6
+==================================================================
+Zadání:
+Jaký je měsíční vývoj výdejů (počet výdejních pohybů a vydané množství) v roce 2025?
+
+Příkaz:
+db.pohyby_zasob.aggregate([
+  { $match: { typ: "VYDEJ" } },
+  { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$cas" } }, vydeju: { $sum: 1 }, vydano_ks: { $sum: { $abs: "$mnozstvi" } } } },
+  { $sort: { _id: 1 } },
+  { $project: { _id: 0, mesic: "$_id", vydeju: 1, vydano_ks: 1 } }
+])
+
+Výstup:
+[
+  { vydeju: 110, vydano_ks: 1567, mesic: '2025-01' },
+  { vydeju: 304, vydano_ks: 4519, mesic: '2025-02' },
+  { vydeju: 392, vydano_ks: 5399, mesic: '2025-03' },
+  { vydeju: 391, vydano_ks: 5158, mesic: '2025-04' },
+  { vydeju: 538, vydano_ks: 6661, mesic: '2025-05' },
+  { vydeju: 556, vydano_ks: 6274, mesic: '2025-06' },
+  { vydeju: 670, vydano_ks: 8224, mesic: '2025-07' },
+  { vydeju: 584, vydano_ks: 7680, mesic: '2025-08' },
+  { vydeju: 483, vydano_ks: 6698, mesic: '2025-09' },
+  { vydeju: 432, vydano_ks: 5535, mesic: '2025-10' },
+  { vydeju: 353, vydano_ks: 4402, mesic: '2025-11' },
+  { vydeju: 687, vydano_ks: 8045, mesic: '2025-12' }
+]
+
+Vysvětlení:
+$dateToString převede datum pohybu (BSON Date) na řetězec rok-měsíc, podle kterého se seskupuje.
+$match na začátku omezí vstup jen na výdeje. Zbytek je stejný princip jako v předchozích dotazech.
+
+Interpretace:
+Výdeje mají sezónní průběh: nízký leden (výdeje začínají až od 21. 1., předtím se jen přijímalo),
+vrchol v letních měsících (červenec 8 224 ks, pivní sezóna a festivaly) a druhý vrchol v prosinci
+(8 045 ks, Vánoce). Propad v listopadu (4 402 ks) odpovídá útlumu mezi sezónami.
+
+==================================================================
+Dotaz 7
+==================================================================
+Zadání:
+Kolik zboží a kolik peněz (v nákupních cenách) se ztratilo zápornými korekcemi podle důvodu?
+
+Příkaz:
+db.pohyby_zasob.aggregate([
+  { $match: { typ: "KOREKCE", mnozstvi: { $lt: 0 } } },
+  { $lookup: { from: "produkty", localField: "sku", foreignField: "_id", as: "p" } },
+  { $unwind: "$p" },
+  { $group: { _id: "$duvod", korekci: { $sum: 1 }, ztrata_ks: { $sum: { $abs: "$mnozstvi" } }, ztrata_kc: { $sum: { $multiply: [{ $abs: "$mnozstvi" }, "$p.cena_nakup_kc"] } } } },
+  { $project: { _id: 0, duvod: "$_id", korekci: 1, ztrata_ks: 1, ztrata_kc: 1 } },
+  { $sort: { ztrata_kc: -1 } }
+])
+
+Výstup:
+[
+  { korekci: 142, ztrata_ks: 480, ztrata_kc: 687590, duvod: 'prošlá trvanlivost' },
+  { korekci: 128, ztrata_ks: 432, ztrata_kc: 642070, duvod: 'rozbité zboží' },
+  { korekci: 117, ztrata_ks: 402, ztrata_kc: 620720, duvod: 'inventurní rozdíl' }
+]
+
+Vysvětlení:
+$match vybere jen záporné korekce (ztráty). $lookup + $unwind připojí produkt kvůli ceně.
+V $group se počet kusů vynásobí nákupní cenou balení ($multiply) a sečte za důvod korekce.
+
+Interpretace:
+Záporné korekce stojí celkem 1 950 380 Kč (387 korekcí). Největší položka je prošlá trvanlivost
+(687 590 Kč), tedy chyba v rotaci zásob (FEFO) – řešitelné prioritním výdejem šarží s blížící
+se expirací. Rozbité zboží (642 070 Kč) je blízko, což ukazuje na problém při manipulaci/přepravě.
+
+==================================================================
+Dotaz 8
+==================================================================
+Zadání:
+Které pivní styly mají největší hodnotu výdejů (v nákupních cenách)? Zobrazit top 5 včetně
+počtu různých produktů, které se v daném stylu vydávaly.
+
+Příkaz:
+db.pohyby_zasob.aggregate([
+  { $match: { typ: "VYDEJ" } },
+  { $lookup: { from: "produkty", localField: "sku", foreignField: "_id", as: "p" } },
+  { $unwind: "$p" },
+  { $group: { _id: "$p.styl", vydano_ks: { $sum: { $abs: "$mnozstvi" } }, hodnota_kc: { $sum: { $multiply: [{ $abs: "$mnozstvi" }, "$p.cena_nakup_kc"] } }, produktu: { $addToSet: "$sku" } } },
+  { $project: { _id: 0, styl: "$_id", vydano_ks: 1, hodnota_kc: 1, produktu: { $size: "$produktu" } } },
+  { $sort: { hodnota_kc: -1 } },
+  { $limit: 5 }
+])
+
+Výstup:
+[
+  { vydano_ks: 8420, hodnota_kc: 10392000, styl: 'Tmavý ležák', produktu: 21 },
+  { vydano_ks: 9794, hodnota_kc: 10227170, styl: 'Světlý ležák', produktu: 51 },
+  { vydano_ks: 9768, hodnota_kc: 9822760, styl: 'Polotmavý ležák', produktu: 26 },
+  { vydano_ks: 5299, hodnota_kc: 9154730, styl: 'Speciál', produktu: 23 },
+  { vydano_ks: 4113, hodnota_kc: 7938930, styl: 'Stout', produktu: 19 }
+]
+
+Vysvětlení:
+Výdeje se spojí s produktem ($lookup + $unwind), seskupí se podle stylu (vnořené pole p.styl).
+$addToSet sbírá unikátní SKU a $size v $project z nich udělá jejich počet.
+
+Interpretace:
+Podle hodnoty vede Tmavý ležák (10,4 mil. Kč), těsně před Světlým ležákem (10,2 mil. Kč), přestože
+světlých ležáků se vydalo více kusů (9 794 vs. 8 420) a mají 2,4× víc položek v sortimentu.
+Tmavé ležáky a speciály/stouty mají vyšší cenu za kus. Podle objemu je tedy výhodné držet široký sortiment
+světlých ležáků, podle tržeb je klíčový i užší tmavý sortiment.
+
+==================================================================
+Dotaz 9
+==================================================================
+Zadání:
+Které tři sklady jsou nejblíž k Hradci Králové (souřadnice 15,8328 E; 50,2092 N)?
+(Např. pro nouzové zásobování při výpadku.)
+
+Příkaz:
+db.sklady.createIndex({ poloha: "2dsphere" });
+db.sklady.aggregate([
+  { $geoNear: { near: { type: "Point", coordinates: [15.8328, 50.2092] }, distanceField: "vzdalenost_m", spherical: true } },
+  { $limit: 3 },
+  { $project: { _id: 1, nazev: 1, kraj: 1, vzdalenost_km: { $round: [{ $divide: ["$vzdalenost_m", 1000] }, 1] } } }
+])
+
+Výstup:
+poloha_2dsphere
+[
+  { _id: 'S06', nazev: 'Regionální sklad Hradec Králové', kraj: 'Královéhradecký kraj', vzdalenost_km: 0.1 },
+  { _id: 'S09', nazev: 'Regionální sklad Pardubice', kraj: 'Pardubický kraj', vzdalenost_km: 19.8 },
+  { _id: 'S14', nazev: 'Regionální sklad Mladá Boleslav', kraj: 'Středočeský kraj', vzdalenost_km: 69.7 }
+]
+
+Vysvětlení:
+Geoprostorový dotaz vyžaduje 2dsphere index na poli poloha (GeoJSON Point) – první příkaz ho
+vytvoří (vypíše název indexu). $geoNear musí být první fází agregace; spherical: true počítá
+vzdálenost na kouli v metrech a vrací dokumenty seřazené od nejbližšího. Ve výsledku se vzdálenost
+převede na km.
+
+Interpretace:
+Nejbližší je samotný hradecký sklad (0,1 km), dále Pardubice (19,8 km) a Mladá Boleslav (69,7 km).
+Pardubický sklad je tedy přirozená záloha pro Královéhradecký kraj. Ukazuje to výhodu MongoDB:
+geoprostorové dotazy jsou součástí DB, bez externího GIS.
+
+==================================================================
+Dotaz 10
+==================================================================
+Zadání:
+Které trasy přesunů mezi sklady mají největší objem? (odkud → kam)
+
+Příkaz:
+db.pohyby_zasob.aggregate([
+  { $match: { typ: "PRESUN_ODCHOZI" } },
+  { $group: { _id: { z: "$sklad_id", do: "$protistrana_sklad_id" }, presunu: { $sum: 1 }, ks: { $sum: { $abs: "$mnozstvi" } } } },
+  { $project: { _id: 0, z: "$_id.z", do: "$_id.do", presunu: 1, ks: 1 } },
+  { $sort: { ks: -1 } },
+  { $limit: 5 }
+])
+
+Výstup:
+[
+  { presunu: 41, ks: 1560, z: 'S02', do: 'S05' },
+  { presunu: 39, ks: 1361, z: 'S02', do: 'S07' },
+  { presunu: 33, ks: 1239, z: 'S02', do: 'S04' },
+  { presunu: 32, ks: 1224, z: 'S02', do: 'S08' },
+  { presunu: 27, ks: 1180, z: 'S02', do: 'S13' }
+]
+
+Vysvětlení:
+Seskupuje se podle složeného klíče (zdrojový sklad, cílový sklad). Cílový sklad je v odchozím
+pohybu v poli protistrana_sklad_id. Pro každou trasu se spočítá počet přesunů a množství.
+
+Interpretace:
+Všech pět nejvytíženějších tras vychází ze skladu S02 (centrální sklad Brno). Zásobuje regionální sklady
+S05, S07, S04, S08 a S13. Brno tak funguje jako hlavní distribuční uzel (hub-and-spoke).
+Výpadek tohoto skladu by ohrozil zásobování většiny regionů – dobrý argument pro záložní trasu přes Prahu (S01).
+
+==================================================================
+Dotaz 11
+==================================================================
+Zadání:
+Jak se vyvíjí kumulativní stav zásob (součet všech pohybů od začátku roku) v centrálním skladu
+Praha (S01) na konci jednotlivých měsíců?
+
+Příkaz:
+db.pohyby_zasob.aggregate([
+  { $match: { sklad_id: "S01" } },
+  { $group: { _id: { $dateToString: { format: "%Y-%m", date: "$cas" } }, zmena: { $sum: "$mnozstvi" } } },
+  { $setWindowFields: { sortBy: { _id: 1 }, output: { stav_konec_mesice: { $sum: "$zmena", window: { documents: ["unbounded", "current"] } } } } },
+  { $project: { _id: 0, mesic: "$_id", zmena: 1, stav_konec_mesice: 1 } },
+  { $sort: { mesic: 1 } }
+])
+
+Výstup:
+[
+  { zmena: 9202, stav_konec_mesice: 9202, mesic: '2025-01' },
+  { zmena: 2936, stav_konec_mesice: 12138, mesic: '2025-02' },
+  { zmena: 2882, stav_konec_mesice: 15020, mesic: '2025-03' },
+  { zmena: 3381, stav_konec_mesice: 18401, mesic: '2025-04' },
+  { zmena: 6173, stav_konec_mesice: 24574, mesic: '2025-05' },
+  { zmena: 3705, stav_konec_mesice: 28279, mesic: '2025-06' },
+  { zmena: 4945, stav_konec_mesice: 33224, mesic: '2025-07' },
+  { zmena: 6150, stav_konec_mesice: 39374, mesic: '2025-08' },
+  { zmena: 5667, stav_konec_mesice: 45041, mesic: '2025-09' },
+  { zmena: 3897, stav_konec_mesice: 48938, mesic: '2025-10' },
+  { zmena: 2148, stav_konec_mesice: 51086, mesic: '2025-11' },
+  { zmena: -2229, stav_konec_mesice: 48857, mesic: '2025-12' }
+]
+
+Vysvětlení:
+Dotaz filtruje na S01 (targeted na jediný shard) a seskupí změnu zásob po měsících. Fáze
+$setWindowFields (okenní funkce od MongoDB 5.0) seřadí měsíce a spočítá průběžný součet:
+okno documents: ["unbounded", "current"] znamená „od prvního měsíce do aktuálního“. Odpovídá to SQL
+SUM() OVER (ORDER BY mesic ROWS UNBOUNDED PRECEDING).
+
+Interpretace:
+Zásoby pražského skladu rostou celý rok až na 51 086 balení v listopadu a v prosinci mírně klesají
+(-2 229) – poprvé v roce převýšily výdeje a odchozí přesuny příjmy. Pro srovnání
+s kapacitou skladu (13 000 palet) by bylo potřeba přepočítat balení na palety (pole na_palete v produktech);
+dotaz ukazuje jen celkový počet balení.
+
+==================================================================
+Dotaz 12  (CLUSTER – distribuce dat)
+==================================================================
+Zadání:
+Jak jsou dokumenty kolekce pohyby_zasob rozloženy mezi tři shardy a které rozsahy shard klíče
+{sklad_id, cas} jednotlivé shardy obsluhují?
+
+Příkaz:
+db.pohyby_zasob.aggregate([
+  { $collStats: { storageStats: {} } },
+  { $project: { _id: 0, shard: 1, dokumentu: "$storageStats.count", velikost_kB: { $round: [{ $divide: ["$storageStats.size", 1024] }, 0] } } },
+  { $sort: { shard: 1 } }
+])
+
+db.getSiblingDB("config").chunks.aggregate([
+  { $lookup: { from: "collections", localField: "uuid", foreignField: "uuid", as: "c" } },
+  { $match: { "c._id": "pivo.pohyby_zasob" } },
+  { $project: { _id: 0, shard: 1, od: "$min.sklad_id", do: "$max.sklad_id" } },
+  { $sort: { od: 1 } }
+])
+
+// 2) shardedDataDistribution – musí se spustit na databázi admin
+db.getSiblingDB("admin").aggregate([
+  { $shardedDataDistribution: {} },
+  { $match: { ns: "pivo.pohyby_zasob" } },
+  { $unwind: "$shards" },
+  { $project: { _id: 0, shard: "$shards.shardName", dokumentu: "$shards.numOwnedDocuments", bajtu: "$shards.ownedSizeBytes", osirele: "$shards.numOrphanedDocs" } },
+  { $sort: { shard: 1 } }
+])
+
+// 3) getShardDistribution a sh.status()
+db.pohyby_zasob.getShardDistribution()
+sh.status()
+
+Výstup:
+[
+  { shard: 'shard1', dokumentu: 3320, velikost_kB: 543 },
+  { shard: 'shard2', dokumentu: 3532, velikost_kB: 551 },
+  { shard: 'shard3', dokumentu: 3148, velikost_kB: 491 }
+]
+
+[
+  { shard: 'shard1', od: MinKey(), do: 'S03' },
+  { shard: 'shard2', od: 'S03', do: 'S08' },
+  { shard: 'shard3', od: 'S08', do: MaxKey() }
+]
+
+// 2) $shardedDataDistribution
+[
+  { shard: 'shard1', dokumentu: 3320, bajtu: 554440, osirele: 0 },
+  { shard: 'shard2', dokumentu: 3532, bajtu: 561588, osirele: 0 },
+  { shard: 'shard3', dokumentu: 3148, bajtu: 500532, osirele: 0 }
+]
+
+// 3) getShardDistribution (zkráceno)
+Shard shard1 at shard1/s1n1:27017,s1n2:27017,s1n3:27017
+{ data: '543KiB', docs: 3320, chunks: 1, 'estimated data per chunk': '543KiB', 'estimated docs per chunk': 3320 }
+Shard shard3 at shard3/s3n1:27017,s3n2:27017,s3n3:27017
+{ data: '491KiB', docs: 3148, chunks: 1, 'estimated data per chunk': '491KiB', 'estimated docs per chunk': 3148 }
+Shard shard2 at shard2/s2n1:27017,s2n2:27017,s2n3:27017
+{ data: '550KiB', docs: 3532, chunks: 1, 'estimated data per chunk': '550KiB', 'estimated docs per chunk': 3532 }
+Totals
+{ data: '1.54MiB', docs: 10000, chunks: 3,
+  'Shard shard1': [ '34.26 % data', '33.2 % docs in cluster', '167B avg obj size on shard' ],
+  'Shard shard3': [ '30.99 % data', '31.48 % docs in cluster', '159B avg obj size on shard' ],
+  'Shard shard2': [ '34.73 % data', '35.32 % docs in cluster', '159B avg obj size on shard' ] }
+
+// sh.status() (zkráceno na podstatné části)
+shards:   shard1, shard2, shard3 (state: 1)
+balancer: Currently enabled: yes, Currently running: no, Failed balancer rounds in last 5 attempts: 0
+pivo.pohyby_zasob  shardKey: { sklad_id: 1, cas: 1 }, chunkMetadata: shard1 1 chunk, shard2 1 chunk, shard3 1 chunk
+  { sklad_id: MinKey, cas: MinKey } -> { sklad_id: 'S03', cas: MinKey }  on shard1
+  { sklad_id: 'S03',  cas: MinKey } -> { sklad_id: 'S08', cas: MinKey }  on shard2
+  { sklad_id: 'S08',  cas: MinKey } -> { sklad_id: MaxKey, cas: MaxKey } on shard3
+
+Vysvětlení:
+První příkaz používá fázi $collStats, která se na sharded kolekci vykoná na každém shardu zvlášť
+a vrátí jeden dokument za shard (počet dokumentů a velikost dat). Druhý čte metadata clusteru
+z databáze config – kolekce chunks obsahuje rozsahy shard klíče (min–max) a shard, ve kterém chunk leží.
+Kolekce se napojuje přes UUID kolekce na config.collections. Doplňující třetí a čtvrtý pohled: $shardedDataDistribution (od MongoDB 6.0.3, musí běžet na databázi admin) vrací pro každou sharded kolekci počet vlastněných a osiřelých dokumentů a velikost po shardech; getShardDistribution() je shell pomocník, který ze statistik spočítá podíl dat a dokumentů na shard a odhad na chunk; sh.status() vypíše shardy, stav balanceru a rozsahy chunků z config databáze.
+
+Interpretace:
+Data jsou rozdělena téměř rovnoměrně (3 320 / 3 532 / 3 148 dokumentů, tj. 33 / 35 / 31 %). Důvodem je ruční
+předdělení (splitAt) v sharding.js: shard1 obsluhuje sklady S01–S02, shard2 S03–S07 a shard3 S08–S14.
+Dokumenty jednoho skladu tedy leží vždy na jednom shardu (viz dotaz 13), ale zátěž je mezi shardy vyvážená.
+Pokud by některý sklad dramaticky narostl, balancer může rozdělit chunk uvnitř skladu podle času (proto je klíč složený). Všechny čtyři pohledy se shodují: 3 chunky po jednom na shard, žádné osiřelé dokumenty (numOrphanedDocs = 0), podíl dokumentů 33,2 / 35,3 / 31,5 %. Podle $shardedDataDistribution zabírá shard1 554 kB, shard2 562 kB a shard3 501 kB, tedy rozdíl velikosti mezi nejmenším a největším shardem je jen 12 %. Hranice chunků odpovídají shard klíči (první složka sklad_id), proto jsou chunky řazené po skladech.
+
+==================================================================
+Dotaz 13  (CLUSTER – targeted vs. scatter-gather)
+==================================================================
+Zadání:
+Kolik shardů musí zpracovat dotaz podle shard klíče (sklad + období) a kolik dotaz, který shard klíč
+nepoužívá (typ + důvod)? Porovnat počet zkoumaných dokumentů.
+
+Příkaz:
+const a = db.pohyby_zasob.find({ sklad_id: "S05", cas: { $gte: ISODate("2025-06-01"), $lt: ISODate("2025-07-01") } }).explain("executionStats");
+printjson({ stage: a.queryPlanner.winningPlan.stage, shardy: a.queryPlanner.winningPlan.shards.map(s => s.shardName).sort(), nReturned: a.executionStats.nReturned, docsExamined: a.executionStats.totalDocsExamined, keysExamined: a.executionStats.totalKeysExamined });
+
+const b = db.pohyby_zasob.find({ typ: "KOREKCE", duvod: "rozbité zboží" }).explain("executionStats");
+printjson({ stage: b.queryPlanner.winningPlan.stage, shardy: b.queryPlanner.winningPlan.shards.map(s => s.shardName).sort(), nReturned: b.executionStats.nReturned, docsExamined: b.executionStats.totalDocsExamined, keysExamined: b.executionStats.totalKeysExamined });
+
+Výstup:
+{ stage: 'SINGLE_SHARD', shardy: [ 'shard2' ], nReturned: 78, docsExamined: 78, keysExamined: 78 }
+{ stage: 'SHARD_MERGE', shardy: [ 'shard1', 'shard2', 'shard3' ], nReturned: 128, docsExamined: 10000, keysExamined: 0 }
+
+Vysvětlení:
+explain("executionStats") vrátí plán provedení i skutečné statistiky. Router mongos rozhoduje podle
+shard klíče: v prvním dotazu je v podmínce prefix klíče (sklad_id) i rozsah času, takže mongos pošle dotaz
+jen na shard, který vlastní příslušný chunk (SINGLE_SHARD). Druhý dotaz shard klíč neobsahuje, proto se
+musí poslat na všechny shardy a výsledky se sloučí (SHARD_MERGE, scatter-gather).
+
+Interpretace:
+Dotaz podle shard klíče zasáhl jediný shard (shard2) a přečetl přesně 78 dokumentů přes index {sklad_id, cas}.
+Dotaz bez shard klíče musel oslovit všechny 3 shardy, a protože nemá vhodný index, prošel všech 10 000 dokumentů
+(COLLSCAN, keysExamined = 0), aby našel 128 výsledků. Poučení: ve sharded clusteru je potřeba dotazy
+cílit podle shard klíče a pro časté dotazy typ/důvod vytvořit další index – jinak se škálování horizontálně neprojeví.
+
+==================================================================
+Dotaz 14  (CLUSTER – výpadek uzlu)
+==================================================================
+Zadání:
+Co se stane, když vypadne primární uzel shardu 1 (s1n1)? Zvolí se nový primární uzel
+a lze dál zapisovat do dat tohoto shardu přes mongos? Po obnovení uzlu ověřit stav.
+
+Příkaz:
+# 1. Stav replikační sady shard1 před výpadkem
+docker exec mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@s1n2:27017/?authSource=admin&directConnection=true" --quiet --eval "rs.status().members.map(m => ({ uzel: m.name, stav: m.stateStr, health: m.health }))"'
+
+# 2. Zastavení primárního uzlu a chvíli počkat na volbu (election)
+docker compose stop s1n1
+docker exec mongos sleep 20
+
+# 3. Stav po výpadku
+docker exec mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@s1n2:27017/?authSource=admin&directConnection=true" --quiet --eval "rs.status().members.map(m => ({ uzel: m.name, stav: m.stateStr, health: m.health }))"'
+
+# 4. Zápis do shardu 1 přes mongos (sklad S01) s potvrzením většiny uzlů a čtení
+docker exec mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@localhost:27017/pivo?authSource=admin" --quiet --eval "db.pohyby_zasob.insertOne({ _id: \"TEST-FAILOVER\", sklad_id: \"S01\", sku: \"PIV-0001\", typ: \"PRIJEM\", mnozstvi: 10, cas: new Date() }, { writeConcern: { w: \"majority\", wtimeout: 10000 } }); db.pohyby_zasob.countDocuments({ sklad_id: \"S01\" })"'
+
+# 5. Obnovení uzlu a úklid testovacího dokumentu
+docker compose start s1n1
+docker exec mongos sleep 20
+docker exec mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@s1n2:27017/?authSource=admin&directConnection=true" --quiet --eval "rs.status().members.map(m => ({ uzel: m.name, stav: m.stateStr, health: m.health }))"'
+docker exec mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@localhost:27017/pivo?authSource=admin" --quiet --eval "db.pohyby_zasob.deleteOne({ _id: \"TEST-FAILOVER\" })"'
+
+Výstup:
+# 1 (před výpadkem)
+[
+  { uzel: 's1n1:27017', stav: 'PRIMARY', health: 1 },
+  { uzel: 's1n2:27017', stav: 'SECONDARY', health: 1 },
+  { uzel: 's1n3:27017', stav: 'SECONDARY', health: 1 }
+]
+# 2
+s1n1
+# 3 (po výpadku)
+[
+  { uzel: 's1n1:27017', stav: '(not reachable/healthy)', health: 0 },
+  { uzel: 's1n2:27017', stav: 'PRIMARY', health: 1 },
+  { uzel: 's1n3:27017', stav: 'SECONDARY', health: 1 }
+]
+# 4 (zápis přes mongos proběhl a počet pohybů skladu S01 včetně testovacího dokumentu)
+1603
+# 5 (po obnovení)
+s1n1
+[
+  { uzel: 's1n1:27017', stav: 'PRIMARY', health: 1 },
+  { uzel: 's1n2:27017', stav: 'SECONDARY', health: 1 },
+  { uzel: 's1n3:27017', stav: 'SECONDARY', health: 1 }
+]
+{ acknowledged: true, deletedCount: 1 }
+
+Vysvětlení:
+Každý shard je tříčlenná replikační sada. docker compose stop simuluje pád uzlu s1n1. Zbylé dva uzly (většina
+2 ze 3) po vypršení heartbeat timeoutu zvolí nového primárního (election, protokol Raft-like).
+Zápis přes mongos používá writeConcern w: "majority" – potvrzení až po zapsání na většinu uzlů,
+takže nepřijde o data ani při dalším výpadku. wtimeout omezuje čekání. Po obnovení se s1n1 sám připojí,
+dožene oplog a (protože má vyšší prioritu) znovu převezme roli primárního.
+
+Interpretace:
+Do 20 s po výpadku převzal roli primárního s1n2, zápis i čtení přes mongos fungovaly bez zásahu
+aplikace a data nebyla ztracena (počet S01 = 1 602 + 1 testovací dokument). Cluster tak přežije
+ztrátu jednoho uzlu v každé replikační sadě (včetně config serverů). Po restartu se uzel vrátil do sady
+(a znovu se stal primárním) a testovací dokument byl smazán, takže stav je opět 10 000 pohybů.
+
+==================================================================
+Dotaz 15  (CLUSTER – konzistence a replikace)
+==================================================================
+Zadání:
+Je zápis s w: "majority" viditelný i na sekundárním uzlu? A co se stane se zápisem do shardu,
+který ztratil většinu uzlů (2 ze 3 jsou nedostupné)? Jak se cluster zachová z pohledu CAP?
+
+Příkaz:
+# A) Zápis do shardu 2 (sklad S05) potvrzený většinou a okamžité přečtení ze sekundárního uzlu s2n2
+docker exec mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@localhost:27017/pivo?authSource=admin" --quiet --eval "db.pohyby_zasob.insertOne({ _id: \"TEST-REPL\", sklad_id: \"S05\", sku: \"PIV-0001\", typ: \"PRIJEM\", mnozstvi: 10, cas: new Date() }, { writeConcern: { w: \"majority\", j: true } })"'
+docker exec mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@s2n2:27017/pivo?authSource=admin&directConnection=true&readPreference=secondary" --quiet --eval "printjson({ jsem_secondary: db.hello().secondary, dokument: db.pohyby_zasob.findOne({ _id: \"TEST-REPL\" }, { sklad_id: 1, typ: 1, mnozstvi: 1 }) })"'
+
+# B) Výpadek dvou ze tří uzlů shardu 3 a pokus o zápis do skladu S10 (shard 3)
+docker compose stop s3n2 s3n3
+docker exec mongos sleep 25
+docker exec mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@s3n1:27017/?authSource=admin&directConnection=true" --quiet --eval "rs.status().members.map(m => ({ uzel: m.name, stav: m.stateStr }))"'
+docker exec mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@localhost:27017/pivo?authSource=admin" --quiet --eval "try { db.pohyby_zasob.insertOne({ _id: \"TEST-QUORUM\", sklad_id: \"S10\", sku: \"PIV-0001\", typ: \"PRIJEM\", mnozstvi: 10, cas: new Date() }, { writeConcern: { w: \"majority\", wtimeout: 5000 } }) } catch (e) { print(e.message) }"'
+
+# C) Čtení dat z ostatních shardů během výpadku, pak obnovení a úklid
+docker exec mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@localhost:27017/pivo?authSource=admin" --quiet --eval "db.pohyby_zasob.countDocuments({ sklad_id: \"S01\" })"'
+docker compose start s3n2 s3n3
+docker exec mongos sleep 25
+docker exec mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@localhost:27017/pivo?authSource=admin" --quiet --eval "db.pohyby_zasob.deleteMany({ _id: { \$in: [\"TEST-REPL\", \"TEST-QUORUM\"] } })"'
+
+Výstup:
+# A) zápis a čtení ze sekundárního uzlu
+{ acknowledged: true, insertedId: 'TEST-REPL' }
+{
+  jsem_secondary: true,
+  dokument: { _id: 'TEST-REPL', sklad_id: 'S05', typ: 'PRIJEM', mnozstvi: 10 }
+}
+# B) shard 3 se dvěma uzly dole
+s3n2
+s3n3
+[
+  { uzel: 's3n1:27017', stav: 'SECONDARY' },
+  { uzel: 's3n2:27017', stav: '(not reachable/healthy)' },
+  { uzel: 's3n3:27017', stav: '(not reachable/healthy)' }
+]
+Write results unavailable from failing to target a host in the shard shard3 :: caused by :: Could not find host matching read preference { mode: "primary" } for set shard3
+# C) čtení z jiného shardu během výpadku, po obnovení a úklid
+1602
+s3n2
+s3n3
+{ acknowledged: true, deletedCount: 1 }
+
+Vysvětlení:
+A) w: "majority" znamená, že mongos vrátí potvrzení až po zapsání na většinu uzlů replikační sady (j: true
+navíc vyžaduje zápis do žurnálu na disku). Čtení s readPreference=secondary přímo na uzlu s2n2 ukazuje,
+že dokument je už replikovaný. B) Po zastavení dvou uzlů zůstal s3n1 sám (1 ze 3 – bez většiny), takže se
+sám degradoval na SECONDARY a shard nemá primární uzel. Zápisy do něj se odmítají, čtení z ostatních shardů
+(C) funguje dál. Při obnovení uzlů proběhla nová volba a shard se vrátil do provozu; test. dokument
+TEST-QUORUM nebyl nikdy zapsán, TEST-REPL je smazán (deletedCount: 1).
+
+Interpretace:
+Dokument zapsaný s w: "majority" byl okamžitě čitelný i na sekundárním uzlu, takže nehrozí ztráta potvrzených zápisů
+ani při failoveru. Při ztrátě většiny uzlů v jednom shardu se MongoDB zachová jako CP systém (CAP):
+dá přednost konzistenci před dostupností – zápisy do postiženého shardu (sklady S08–S14) selžou
+(v našem pokusu po cca 15 s timeoutu), místo aby se riskovalo rozdvojení dat (split-brain). Zbylé dva shardy
+ale zůstávají plně dostupné pro čtení i zápis (částečná dostupnost celého clusteru). V režimu PACELC odpovídá PC/EC: za
+konzistenci platíme latencí (majority potvrzení) a nedostupností menšinové části.
+
+==================================================================
+Dotaz 16  (CLUSTER – analyzeShardKey)
+==================================================================
+Zadání:
+Je zvolený shard key {sklad_id, cas} opodstatněný? Porovnat jeho kardinalitu, frekvenci nejčastější hodnoty a monotónnost s alternativami {sklad_id}, {cas} a {sku}.
+
+Příkaz:
+// pomocné dočasné indexy (analyzeShardKey vyžaduje podpůrný index) – na konci se zase smažou
+db.pohyby_zasob.createIndex({ cas: 1 }, { name: "tmp_cas" });
+db.pohyby_zasob.createIndex({ sku: 1 }, { name: "tmp_sku" });
+for (const k of [{ sklad_id: 1, cas: 1 }, { sklad_id: 1 }, { cas: 1 }, { sku: 1 }]) {
+  const r = db.getSiblingDB("admin").runCommand({ analyzeShardKey: "pivo.pohyby_zasob", key: k, keyCharacteristics: true, readWriteDistribution: false }).keyCharacteristics;
+  printjson({ klic: k, kardinalita: Number(r.numDistinctValues), nejcastejsi_frekvence: Number(r.mostCommonValues[0].frequency), nejcastejsi_hodnota: r.mostCommonValues[0].value, monotonicita: r.monotonicity });
+}
+db.pohyby_zasob.dropIndex("tmp_cas");
+db.pohyby_zasob.dropIndex("tmp_sku");
+
+Výstup:
+{ klic: { sklad_id: 1, cas: 1 }, kardinalita: 9971, nejcastejsi_frekvence: 2,    nejcastejsi_hodnota: { sklad_id: 'S01', cas: ISODate('2025-02-13T10:42:00.000Z') }, monotonicita: { recordIdCorrelationCoefficient: 0.5103833089, type: 'not monotonic' } }
+{ klic: { sklad_id: 1 },           kardinalita: 14,   nejcastejsi_frekvence: 1718, nejcastejsi_hodnota: { sklad_id: 'S02' },                                      monotonicita: { recordIdCorrelationCoefficient: 0.5103833089, type: 'not monotonic' } }
+{ klic: { cas: 1 },                kardinalita: 9749, nejcastejsi_frekvence: 3,    nejcastejsi_hodnota: { cas: ISODate('2025-08-04T12:56:00.000Z') },            monotonicita: { recordIdCorrelationCoefficient: 0.9896232187, type: 'monotonic' } }
+{ klic: { sku: 1 },                kardinalita: 283,  nejcastejsi_frekvence: 520,  nejcastejsi_hodnota: { sku: 'PIV-0020' },                                     monotonicita: { recordIdCorrelationCoefficient: 0.0567593659, type: 'not monotonic' } }
+
+Vysvětlení:
+Příkaz analyzeShardKey (MongoDB 7.0+) vzorkuje kolekci a pro zvolený klíč vypočítá metriky. Kardinalita (numDistinctValues) říká, na kolik různých hodnot lze data rozdělit, tj. kolik nejvýše chunků může vzniknout. Frekvence (mostCommonValues) je počet dokumentů sdílejících nejčastější hodnotu – velké číslo znamená nedělitelný „jumbo“ chunk. Monotónnost (recordIdCorrelationCoefficient) měří korelaci hodnoty klíče s pořadím vložení: blízko 1 = klíč jen roste, a všechny nové zápisy by tedy šly do posledního chunku (hot shard). Příkaz vyžaduje podpůrný index, proto se pro srovnávané klíče vytvoří dočasné indexy.
+
+Interpretace:
+Zvolený složený klíč {sklad_id, cas} má téměř plnou kardinalitu (9 971 z 10 000 dokumentů), nejčastější hodnota se vyskytuje jen 2× (žádný chunk nelze „zaseknout“ na jedné hodnotě) a není monotónní (korelace 0,51). {sklad_id} samotný má kardinalitu jen 14 a sklad S02 obsahuje 1 718 dokumentů (17 %), takže chunk nešel dělit uvnitř skladu. {cas} samotný má sice vysokou kardinalitu, ale je monotónní (korelace 0,99) – všechny nové zápisy by mířily do posledního chunku na jednom shardu. {sku} je nemonotónní, ale cílení dotazů podle skladu by selhalo (dotazy musí na všechny shardy) a nejčastější SKU má 520 dokumentů. Složený klíč tedy spojuje cílení dotazů podle skladu s vysokou kardinalitou a bez hot shardu.
+
+==================================================================
+Dotaz 17  (SCHÉMA – validace $jsonSchema)
+==================================================================
+Zadání:
+Odmítne databáze dokument, který neodpovídá schématu (neplatný typ pohybu, množství mimo rozsah, špatný formát sklad_id)?
+
+Příkaz:
+try { db.pohyby_zasob.insertOne({ sklad_id: "S01", sku: "PIV-0001", typ: "NEPLATNY_TYP", mnozstvi: 5000, cas: new Date() }); }
+catch (e) { print(e.message); printjson(e.errInfo.details.schemaRulesNotSatisfied); }
+
+try { db.pohyby_zasob.insertOne({ sklad_id: "sklad1", sku: "PIV-0001", typ: "PRIJEM", mnozstvi: 10, cas: new Date() }); }
+catch (e) { print(e.message); }
+
+print("dokumentů po pokusech: " + db.pohyby_zasob.countDocuments({}));
+db.getCollectionInfos({ name: "pohyby_zasob" })[0].options  // validationLevel / validationAction
+
+Výstup:
+Document failed validation
+[
+  { operatorName: 'properties', propertiesNotSatisfied: [
+      { propertyName: 'typ', details: [ { operatorName: 'enum', reason: 'value was not found in enum', consideredValue: 'NEPLATNY_TYP' } ] },
+      { propertyName: 'mnozstvi', details: [ { operatorName: 'maximum', specifiedAs: { maximum: 1000 }, reason: 'comparison failed', consideredValue: 5000 } ] }
+  ] }
+]
+Document failed validation
+dokumentů po pokusech: 10000
+{ validator: { $jsonSchema: { ... } }, validationLevel: 'strict', validationAction: 'error' }
+
+Vysvětlení:
+Kolekce byla vytvořena (schema.js) s validátorem $jsonSchema, validationLevel: "strict" (kontrolují se všechny vkládané i měněné dokumenty) a validationAction: "error" (nevalidní zápis se odmítne, ne jen zaloguje). Při chybě vrací databáze v errInfo.details.schemaRulesNotSatisfied přesně uvedená porušená pravidla (operátor, hodnota). Validace běží na shardech, takže chrání i zápisy přes mongos.
+
+Interpretace:
+První dokument porušil dvě pravidla zároveň (typ není v enum, množství 5000 překračuje maximum 1000). Druhý nesplnil vzor ^S[0-9]{2}$ pro sklad_id. Počet dokumentů zůstal 10 000, takže se do databáze nic nedostalo. Zároveň je vidět, že validace hlídá strukturu a rozsahy, ne referenční integritu (osiřelá SKU z dotazu 4 projdou, pokud mají správný formát).
+
+==================================================================
+Dotaz 18  (CLUSTER – latence vs. konzistence (PACELC))
+==================================================================
+Zadání:
+Kolik stojí vyšší záruka zápisu a čtení? Změřit průměrnou dobu jednoho zápisu s w:1, w:"majority", w:"majority"+j:true a w:3 a jednoho čtení z primárního a sekundárního uzlu.
+
+Příkaz:
+const c = db.getSiblingDB("pivo").pohyby_zasob, N = 300;
+function zapis(wc) { const t0 = Date.now();
+  for (let i = 0; i < N; i++) c.insertOne({ _id: "LAT-" + JSON.stringify(wc) + i, sklad_id: "S01", sku: "PIV-0001", typ: "PRIJEM", mnozstvi: 1, cas: new Date() }, { writeConcern: wc });
+  return ((Date.now() - t0) / N).toFixed(2); }
+function cteni(pref, rc) { const t0 = Date.now();
+  for (let i = 0; i < N; i++) c.find({ sklad_id: "S01", cas: { $gte: ISODate("2025-06-01"), $lt: ISODate("2025-06-03") } }).readPref(pref).readConcern(rc).toArray();
+  return ((Date.now() - t0) / N).toFixed(2); }
+print("w:1                 " + zapis({ w: 1 }));
+print("w:majority          " + zapis({ w: "majority" }));
+print("w:majority + j:true " + zapis({ w: "majority", j: true }));
+print("w:3                 " + zapis({ w: 3 }));
+c.deleteMany({ _id: /^LAT-/ });
+print("čtení primary/local     " + cteni("primary", "local"));
+print("čtení primary/majority  " + cteni("primary", "majority"));
+print("čtení secondary/local   " + cteni("secondary", "local"));
+
+Výstup:
+# 1. běh (průměr ms na operaci, 300 operací přes mongos)
+w:1                 7.16
+w:majority          12.00
+w:majority + j:true 18.21
+w:3                 8.49
+čtení primary/local     3.91
+čtení primary/majority  3.42
+čtení secondary/local   4.57
+
+# 2. běh
+w:1                 4.35
+w:majority          8.90
+w:majority + j:true 7.15
+w:3                 9.11
+čtení primary/local     4.46
+čtení primary/majority  2.97
+čtení secondary/local   2.04
+
+Vysvětlení:
+writeConcern určuje, kolik uzlů musí zápis potvrdit, než server vrátí odpověď: w:1 jen primární uzel, w:"majority" většinu členů sady (2 ze 3), j:true navíc zápis do žurnálu na disku, w:3 všechny uzly. readConcern určuje, jaká verze dat se čte (local = co má uzel, majority = jen data potvrzená většinou) a readPreference, z jakého uzlu (primary / secondary). Měření se opakovalo dvakrát (300 operací na variantu), protože Docker na jednom stroji dává kolísavé hodnoty. Výchozí nastavení clusteru (getDefaultRWConcern) je w:"majority" a readConcern local.
+
+Interpretace:
+V obou bězích je zápis s w:"majority" přibližně 2× pomalejší než w:1 (12,0 vs. 7,2 ms a 8,9 vs. 4,4 ms), protože server čeká na replikaci alespoň na jeden sekundární uzel. To je konkrétní cena za konzistenci v PACELC (PC/EC): v běžném provozu bez výpadku platíme latencí za záruku, že potvrzený zápis nezmizí po failoveru. S w:1 je zápis rychlejší, ale při pádu primárního uzlu před replikací by se potvrzený zápis mohl ztratit (rollback). U čtení jsou rozdíly mezi variantami v rámci šumu měření (2–5 ms, pořadí se mezi běhy mění), takže na těchto datech ani na jednom stroji nelze říct, že čtení ze sekundárního uzlu je rychlejší; jeho přínos je v rozložení zátěže a cena v případně zastaralých datech.
+
+==================================================================
+Dotaz 19  (CLUSTER – uzly, replication lag a velikost chunků)
+==================================================================
+Zadání:
+Kolik dokumentů a dat je na každém z 9 datových uzlů, jaký je replication lag sekundárních uzlů a jak velké jsou jednotlivé chunky?
+
+Příkaz:
+const user = process.env.MONGO_ROOT_USER, pass = process.env.MONGO_ROOT_PASS;
+const sady = { shard1: ["s1n1","s1n2","s1n3"], shard2: ["s2n1","s2n2","s2n3"], shard3: ["s3n1","s3n2","s3n3"] };
+for (const [sada, uzly] of Object.entries(sady)) {
+  for (const u of uzly) {
+    const d = new Mongo(`mongodb://${user}:${pass}@${u}:27017/?authSource=admin&directConnection=true`).getDB("pivo");
+    const st = d.pohyby_zasob.stats();
+    print(`${sada} ${u} ${d.hello().isWritablePrimary ? "PRIMARY  " : "SECONDARY"} dokumentu=${st.count} data_kB=${Math.round(st.size/1024)} disk_kB=${Math.round(st.storageSize/1024)} indexy_kB=${Math.round(st.totalIndexSize/1024)}`);
+  }
+  const s = new Mongo(`mongodb://${user}:${pass}@${uzly[0]}:27017/?authSource=admin&directConnection=true`).getDB("admin").runCommand({ replSetGetStatus: 1 });
+  const p = s.members.find(m => m.stateStr === "PRIMARY");
+  for (const m of s.members) print(`   lag ${m.name}: ${m.stateStr === "PRIMARY" ? "-" : (p.optimeDate - m.optimeDate) / 1000 + " s"}`);
+}
+for (const [sada, od, do_] of [["shard1", MinKey(), "S03"], ["shard2", "S03", "S08"], ["shard3", "S08", MaxKey()]]) {
+  const r = db.runCommand({ dataSize: "pivo.pohyby_zasob", keyPattern: { sklad_id: 1, cas: 1 }, min: { sklad_id: od, cas: MinKey() }, max: { sklad_id: do_, cas: do_ === MaxKey() ? MaxKey() : MinKey() } });
+  print(`chunk na ${sada}: ${r.numObjects} dokumentů, ${Math.round(r.size/1024)} kB`);
+}
+printjson(db.getSiblingDB("config").settings.findOne({ _id: "chunksize" }));
+
+Výstup:
+shard1 s1n1 PRIMARY   dokumentu=3320 data_kB=543 disk_kB=168 indexy_kB=216
+shard1 s1n2 SECONDARY dokumentu=3320 data_kB=543 disk_kB=184 indexy_kB=216
+shard1 s1n3 SECONDARY dokumentu=3320 data_kB=543 disk_kB=184 indexy_kB=216
+   lag s1n1:27017: -   lag s1n2:27017: 0 s   lag s1n3:27017: 0 s
+shard2 s2n1 PRIMARY   dokumentu=3532 data_kB=551 disk_kB=168 indexy_kB=228
+shard2 s2n2 SECONDARY dokumentu=3532 data_kB=551 disk_kB=184 indexy_kB=228
+shard2 s2n3 SECONDARY dokumentu=3532 data_kB=551 disk_kB=184 indexy_kB=228
+   lag s2n2: 0 s   lag s2n3: 0 s
+shard3 s3n1 PRIMARY   dokumentu=3148 data_kB=491 disk_kB=148 indexy_kB=204
+shard3 s3n2 SECONDARY dokumentu=3148 data_kB=491 disk_kB=168 indexy_kB=204
+shard3 s3n3 SECONDARY dokumentu=3148 data_kB=491 disk_kB=168 indexy_kB=204
+   lag s3n2: 0 s   lag s3n3: 0 s
+chunk na shard1: 3320 dokumentů, 543 kB
+chunk na shard2: 3532 dokumentů, 551 kB
+chunk na shard3: 3148 dokumentů, 491 kB
+null
+
+Vysvětlení:
+Skript se připojí přímo (directConnection) na každý ze 9 datových uzlů, pro kolekci vrátí db.collection.stats() (počet dokumentů, velikost dat, velikost na disku po kompresi WiredTiger a velikost indexů). Replication lag se spočítá z replSetGetStatus jako rozdíl optimeDate primárního uzlu a sekundárního uzlu. Velikost chunku vrací příkaz dataSize s rozsahem min–max shard klíče. Poslední řádek ukazuje, jestli je v config.settings nastavená vlastní velikost chunku (null = výchozí 128 MB).
+
+Interpretace:
+Každý ze tří uzlů sady drží stejný počet dokumentů (3 320 / 3 532 / 3 148), repliky jsou tedy plně synchronní a replication lag je 0 s (při tomto objemu a v jednom stroji). Data na disku jsou díky kompresi (snappy) menší (148–184 kB) než logická velikost (491–551 kB); indexy (_id a shard key) zabírají zhruba 40 % velikosti dat. Každý shard má právě jeden chunk o velikosti 491–551 kB, tedy zlomek výchozích 128 MB. Proto by bez předdělení (splitAt v sharding.js) zůstalo všech 10 000 dokumentů v jednom chunku na shard1 a nic by se nerozdělilo. Globální chunk size jsme nesnižovali (null = výchozí), pre-split je vhodnější, protože hranice chunků známe předem (sklady) a balancer nemusí nic přesouvat.

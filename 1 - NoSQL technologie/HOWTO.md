@@ -55,7 +55,7 @@ docker compose down -v    # odstraní i volumes (data, klíč) – další start
 
 - Minimální operační paměť: **4 GB RAM přidělené Dockeru** (doporučeno 8 GB v počítači). Běží 13 kontejnerů
   MongoDB, každý má limit `mem_limit: 400m` a mezipaměť WiredTiger omezenou na 0,25 GB. Naměřené součtové využití
-  všech běžících kontejnerů je přibližně 2,5 GB (jednotlivé uzly 45–340 MB).
+  uzlů MongoDB je přibližně 2,5 GB (jednotlivé uzly 45–340 MB); webový Compass má limit `mem_limit: 512m`.
 - Volné místo na disku: cca 3 GB (obraz `mongo:8.0.34` má 1,3 GB, data jsou řádu desítek MB).
 - Volné porty `27017` (router `mongos`) a `8080` (webový Compass) na hostiteli (jdou změnit v `.env` přes `MONGOS_PORT` a `COMPASS_PORT`).
 - Otestovaná platforma: **x86_64** (Windows 11, Docker Desktop, 12 vláken CPU, 8 GB RAM přidělených Dockeru).
@@ -76,7 +76,7 @@ Konkrétní příkazy a jejich očekávaný výstup, podle kterých se pozná, �
 
 | Kontrola | Příkaz | Očekávaný výstup |
 |---|---|---|
-| stav všech služeb | `docker compose ps -a` | `cfg1–3`, `s1n1–3`, `s2n1–3`, `s3n1–3` a `mongos` ve stavu `Up … (healthy)`; init služby (`keygen`, `init-cfg`, `init-shard1..3`, `init-cluster`, `init-schema`, `init-sharding`, `init-import`) ve stavu `Exited (0)` |
+| stav všech služeb | `docker compose ps -a` | `cfg1–3`, `s1n1–3`, `s2n1–3`, `s3n1–3` a `mongos` ve stavu `Up … (healthy)`, `compass` ve stavu `Up`; init služby (`keygen`, `init-cfg`, `init-shard1..3`, `init-cluster`, `init-schema`, `init-sharding`, `init-import`) ve stavu `Exited (0)` |
 | stav clusteru a počty záznamů na uzlech | `docker compose run --rm check` | u každé sady (`cfg`, `shard1`–`shard3`) jeden uzel `PRIMARY` a dva `SECONDARY` s `health=1`; dokumenty `pohyby_zasob` na shardech: `shard1` 3320, `shard2` 3532, `shard3` 3148 (celkem 10000); `sklady 14`, `produkty 300`, `pohyby_zasob 10000` všechno `OK`; poslední řádek `Cluster je v pořádku.` |
 | přihlášení do databáze (vyžaduje autentizaci) | `docker compose exec mongos bash -c 'mongosh "mongodb://$MONGO_ROOT_USER:$MONGO_ROOT_PASS@localhost:27017/pivo?authSource=admin" --quiet --eval "db.sklady.countDocuments()"'` | `14` |
 | bez přihlášení nelze číst | `docker compose exec mongos mongosh --quiet --eval "db.getSiblingDB('pivo').sklady.countDocuments()"` | chyba `Unauthorized` / `requires authentication` |

@@ -267,10 +267,10 @@ zůstane 10 000.
 
 U MongoDB (bez JVM) se omezuje paměť kontejnerů a cache úložného enginu:
 
-- `mem_limit: 400m` u každého `mongod` a `mongos`,
+- `mem_limit: 400m` u každého `mongod` a `mongos` a `mem_limit: 512m` u webového `compass` (Node.js, bez JVM),
 - `--wiredTigerCacheSizeGB 0.25` u všech uzlů `mongod` (explicitně omezená cache úložného enginu, aby celková paměť 13 uzlů
   zůstala předvídatelná a vešla se do limitu kontejnerů),
-- naměřené využití je 45–340 MB na kontejner, celkem cca 2,5 GB; doporučeno je ≥ 4 GB RAM přidělené Dockeru.
+- naměřené využití uzlů MongoDB je 45–340 MB na kontejner, celkem cca 2,5 GB (Compass je navíc omezen na 512 MB); doporučeno je ≥ 4 GB RAM přidělené Dockeru.
 
 ## Případ užití
 
@@ -1179,7 +1179,7 @@ null
 ## Závěr
 
 Výsledkem je plně automatizovaně spustitelný sharded cluster MongoDB 8.0.34 (13 uzlů), který se po `docker compose up -d`
-během 40–50 sekund sám nastaví, zabezpečí, naplní daty a lze ho zkontrolovat příkazem `docker compose run --rm check`.
+během zhruba 70 sekund sám nastaví, zabezpečí, naplní daty a lze ho zkontrolovat příkazem `docker compose run --rm check`.
 Řešení splňuje požadavky: 3 shardy, 3členné replikační sady, perzistentní volumes, autentizaci s keyFile, healthchecky
 s podmíněnými závislostmi a idempotentní inicializační skripty. Čisté spuštění (`down -v` a `up -d`) bylo opakovaně
 ověřeno.
